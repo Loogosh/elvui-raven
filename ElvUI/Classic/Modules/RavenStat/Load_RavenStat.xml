@@ -1,0 +1,5 @@
+<Ui xmlns='http://www.blizzard.com/wow/ui/'>
+	<Script file='Init.lua'/>
+	<Script file='Enchants.lua'/>
+	<Script file='Window.lua'/>
+</Ui>

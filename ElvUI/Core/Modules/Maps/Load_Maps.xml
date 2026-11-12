@@ -1,0 +1,10 @@
+<Ui xmlns='http://www.blizzard.com/wow/ui/'>
+	<Script file='Minimap.lua'/>
+	<Script file='MinimapButtons.lua'/>
+	<Script file='MinimapTrackingBar.lua'/>
+	<Script file='Worldmap.lua'/>
+	<Script file='RavenMapData.lua'/>
+	<Script file='RavenMapInstances.lua'/>
+	<Script file='RavenMapZoneInfo.lua'/>
+	<Script file='RavenWorldMap.lua'/>
+</Ui>

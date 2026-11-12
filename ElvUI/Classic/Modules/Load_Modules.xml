@@ -1,0 +1,26 @@
+<Ui xmlns='http://www.blizzard.com/wow/ui/'>
+	<Include file='Blizzard\Load_Blizzard.xml'/>
+	<Include file='DataTexts\Load_DataTexts.xml'/>
+	<Include file='DataBars\Load_DataBars.xml'/>
+	<Include file='Skins\Load_Skins.xml'/>
+	<Include file='RavenCore\Load_RavenCore.xml'/>
+	<Script file='TooltipItemPrice.lua'/>
+	<Script file='SwingTimer.lua'/>
+	<Script file='ShotCast.lua'/>
+	<Script file='ChatTimestamps.lua'/>
+	<Script file='MailRecipient.lua'/>
+	<Script file='MailAttach24.lua'/>
+	<Script file='QuestBounds.lua'/>
+	<Script file='QuestData.lua'/>
+	<Script file='QuestLog.lua'/>
+	<Script file='QuestProgressFix.lua'/>
+</Ui>
+
+
+
+
+
+
+
+
+
