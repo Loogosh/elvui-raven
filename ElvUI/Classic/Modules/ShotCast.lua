@@ -5,6 +5,10 @@
 -- SPELL_CAST_START игрока и вручную запускаем ElvUF_Player.Castbar в режиме
 -- empowering: oUF в нём не прячет полосу, когда UnitCastingInfo("player") пуст.
 --
+-- Длительность: GetSpellInfo даёт базу (1500 мс). Реальный каст = база *
+-- (UnitRangedDamage / base weapon Speed) — колчан / Rapid Fire уже в cur speed.
+-- Замер CLEU: 1.5 * (2.181/2.40) ≈ 1.37 с совпал с START→SUCCESS.
+--
 -- /shotcast — вкл/выкл
 
 local E = unpack(ElvUI)
@@ -15,6 +19,8 @@ local UnitGUID = UnitGUID
 local GetSpellInfo = GetSpellInfo
 local UnitCastingInfo = UnitCastingInfo
 local UnitChannelInfo = UnitChannelInfo
+local UnitRangedDamage = UnitRangedDamage
+local GetInventoryItemLink = GetInventoryItemLink
 
 local DEFAULTS = { enabled = true }
 
@@ -29,6 +35,52 @@ end
 
 local playerGUID = UnitGUID('player')
 local activeSpell = nil
+
+-- tooltip cache for ranged weapon base Speed (e.g. "Speed 2.40")
+local speedTip
+local cachedLink, cachedBaseSpeed
+
+local function rangedWeaponBaseSpeed()
+	local link = GetInventoryItemLink and GetInventoryItemLink('player', 18)
+	if not link then return nil end
+	if link == cachedLink and cachedBaseSpeed then return cachedBaseSpeed end
+
+	if not speedTip then
+		speedTip = CreateFrame('GameTooltip', 'ElvUI_ShotCastTip', nil, 'GameTooltipTemplate')
+		speedTip:SetOwner(UIParent, 'ANCHOR_NONE')
+	end
+	speedTip:ClearLines()
+	speedTip:SetInventoryItem('player', 18)
+
+	local base
+	for i = 1, speedTip:NumLines() do
+		local right = _G['ElvUI_ShotCastTipTextRight' .. i]
+		local text = right and right:GetText()
+		if text then
+			local whole, frac = text:match('(%d+)[.,](%d+)')
+			if whole then
+				base = tonumber(whole .. '.' .. frac)
+				break
+			end
+		end
+	end
+
+	cachedLink, cachedBaseSpeed = link, base
+	return base
+end
+
+-- pfUI Aimed/Multi: haste via buffs. Steady Shot: haste is already in UnitRangedDamage.
+local function hastedDurationSec(castTimeMs)
+	local dur = (tonumber(castTimeMs) or 0) / 1000
+	if dur <= 0 then return 0 end
+
+	local cur = UnitRangedDamage and select(1, UnitRangedDamage('player'))
+	local base = rangedWeaponBaseSpeed()
+	if cur and base and cur > 0 and base > 0 then
+		dur = dur * (cur / base)
+	end
+	return dur
+end
 
 local function castbar()
 	local frame = _G.ElvUF_Player
@@ -48,7 +100,7 @@ local function startFake(spellID, name, texture, castTime)
 	local cb = castbar()
 	if not cb then return end
 
-	local dur = (tonumber(castTime) or 0) / 1000
+	local dur = hastedDurationSec(castTime)
 	if dur <= 0 then return end
 
 	activeSpell = spellID
@@ -104,9 +156,15 @@ local unitEvents = CreateFrame('Frame')
 unitEvents:RegisterEvent('UNIT_SPELLCAST_INTERRUPTED')
 unitEvents:RegisterEvent('UNIT_SPELLCAST_SUCCEEDED')
 unitEvents:RegisterEvent('PLAYER_ENTERING_WORLD')
+unitEvents:RegisterEvent('PLAYER_EQUIPMENT_CHANGED')
 unitEvents:SetScript('OnEvent', function(_, event, unit, _, spellID)
 	if event == 'PLAYER_ENTERING_WORLD' then
 		playerGUID = UnitGUID('player')
+		cachedLink, cachedBaseSpeed = nil, nil
+		return
+	end
+	if event == 'PLAYER_EQUIPMENT_CHANGED' then
+		if unit == 18 then cachedLink, cachedBaseSpeed = nil, nil end
 		return
 	end
 	if unit ~= 'player' or not activeSpell then return end
@@ -120,5 +178,3 @@ SlashCmdList['SHOTCAST'] = function()
 	if not d.enabled then stop() end
 	E:Print('ShotCast: ' .. (d.enabled and 'on' or 'off'))
 end
-
-

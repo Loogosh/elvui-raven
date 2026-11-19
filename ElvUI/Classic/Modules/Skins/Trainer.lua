@@ -179,31 +179,11 @@ local function skinTrainerRowIcon(button, category, isExpanded)
 	end
 end
 
--- Один раз за сессию: если кэш пуст и Craft закрыт — открыть Beast Training, чтобы клиент отдал список.
-local didTryCraftSync = false
+-- Кэш библиотеки только если Craft уже открыт как Beast Training.
+-- Авто-CastSpell('Beast Training') при открытии тренера подвешивал клиент и ломал Craft UI.
 local function trySyncBeastTrainingLibrary()
-	if didTryCraftSync then return end
-	if next(craftKnownCache) then
-		didTryCraftSync = true
-		return
-	end
 	if refreshCraftKnownCache() then
-		didTryCraftSync = true
 		return
-	end
-	if InCombatLockdown and InCombatLockdown() then return end
-	if not (BOOKTYPE_SPELL and GetSpellName and CastSpell) then return end
-
-	local i = 1
-	while true do
-		local n = GetSpellName(i, BOOKTYPE_SPELL)
-		if not n then break end
-		if n == 'Beast Training' then
-			didTryCraftSync = true
-			CastSpell(i, BOOKTYPE_SPELL)
-			return
-		end
-		i = i + 1
 	end
 end
 

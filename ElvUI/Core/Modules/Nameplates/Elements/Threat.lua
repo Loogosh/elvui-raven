@@ -33,9 +33,20 @@ end
 function NP:ThreatIndicator_PostUpdate(unit, status)
 	local nameplate, colors, db = self.__owner, NP.db.colors.threat, NP.db.threat
 	local sf = NP:StyleFilterChanges(nameplate)
-	if not status and not sf.Scale then
-		nameplate.ThreatScale = 1
-		NP:ScalePlate(nameplate, 1)
+	-- status==nil: no threat data (dead/respawn/out of combat). Must restore reaction
+	-- colors — otherwise last goodColor/badColor sticks on the recycled nameplate.
+	if not status then
+		nameplate.ThreatStatus = nil
+		if not sf.Scale then
+			nameplate.ThreatScale = 1
+			NP:ScalePlate(nameplate, 1)
+		end
+		if db.useThreatColor and not sf.HealthColor then
+			NP:Health_SetColors(nameplate, false)
+			if nameplate.Health and nameplate.Health.UpdateColor then
+				nameplate.Health:UpdateColor('ThreatIndicator_PostUpdate', unit)
+			end
+		end
 	elseif status and db.enable and db.useThreatColor and not UnitIsTapDenied(unit) then
 		NP:Health_SetColors(nameplate, true)
 		nameplate.ThreatStatus = status

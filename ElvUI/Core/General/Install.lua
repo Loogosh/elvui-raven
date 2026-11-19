@@ -109,6 +109,13 @@ function E:SetupChat(noDisplayMsg)
 	ChatFrame_RemoveChannel(_G.ChatFrame1, TRADE)
 	ChatFrame_AddChannel(rightChatFrame, TRADE)
 
+	-- Raven: World (global) в основном чате по умолчанию — сток SetupChat его не добавлял.
+	if CH and CH.ScheduleEnsureWorldChannel then
+		CH:ScheduleEnsureWorldChannel()
+	elseif CH and CH.EnsureWorldChannel then
+		CH:EnsureWorldChannel()
+	end
+
 	-- set the chat groups names in class color to enabled for all chat groups which players names appear
 	chatGroup = { 'SAY', 'EMOTE', 'YELL', 'WHISPER', 'PARTY', 'PARTY_LEADER', 'RAID', 'RAID_LEADER', 'RAID_WARNING', 'INSTANCE_CHAT', 'INSTANCE_CHAT_LEADER', 'GUILD', 'OFFICER', 'ACHIEVEMENT', 'GUILD_ACHIEVEMENT', 'COMMUNITIES_CHANNEL' }
 	for i = 1, _G.MAX_WOW_CHAT_CHANNELS do
@@ -526,6 +533,7 @@ end
 
 function E:SetupComplete(reload)
 	E.private.install_complete = E.version
+	if E.global then E.global.ravenWorldJoinPending = true end
 
 	if reload then
 		ReloadUI()
@@ -974,3 +982,4 @@ function E:Install()
 	E.InstallFrame:Show()
 	E:NextPage()
 end
+

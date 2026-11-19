@@ -87,6 +87,9 @@ local pickupScope = nil -- откуда взяли предмет (bags/bank)
 -- Предмет на курсоре: слот-источник остаётся как был (не пустой, не серый).
 -- held нужен только чтобы снять isLocked-десатурацию на время драга.
 local held = nil -- { scope, bag, slot }
+-- StackSplit OK often leaks a click into the slot under the dialog and merges
+-- the split stack back. Ignore clicks for a short window after SplitContainerItem.
+local splitClickGuardUntil = 0
 -- После UseContainerItem в контексте переноса (банк/vendor/mail/trade) прячем слот
 -- до подтверждения пустоты/отката. Обычный ПКМ без окон = Use/каст — не прячем.
 local optimistic = {} -- realKey → expire GetTime()
@@ -150,6 +153,10 @@ end
 local function isBankBagID(bagID)
   if bagID == BANK_CONTAINER then return true end
   return type(bagID) == 'number' and bagID >= 5 and bagID <= 10
+end
+
+local function splitClickGuarded()
+  return GetTime() < (splitClickGuardUntil or 0)
 end
 
 local function vkey(bag, slot)
@@ -1115,6 +1122,9 @@ ensureSlotHooks = function(frame)
               return
             end
 
+            -- tail click from StackSplit OK: do not Pickup/merge the split stack
+            if splitClickGuarded() then return end
+
             -- меню сумок банка/персонажа: не перехватывать экипировку сумки
             if isBagEquipMove() then
               if self._ravenOrigOnClick then
@@ -1148,9 +1158,10 @@ ensureSlotHooks = function(frame)
             end
 
             local link = GetContainerItemLink(rb, rs)
-            if link and IsModifiedClick then
-              if IsModifiedClick('CHATLINK') or IsModifiedClick('DRESSUP') then
-                if HandleModifiedItemClick then HandleModifiedItemClick(link) end
+            -- Shift is both CHATLINK and SPLITSTACK. Swallow only if the link
+            -- was actually inserted into chat; otherwise fall through to split.
+            if link and IsModifiedClick and (IsModifiedClick('CHATLINK') or IsModifiedClick('DRESSUP')) then
+              if HandleModifiedItemClick and HandleModifiedItemClick(link) then
                 return
               end
             end
@@ -1180,6 +1191,7 @@ ensureSlotHooks = function(frame)
                 if count > 1 and OpenStackSplitFrame then
                   OpenStackSplitFrame(count, self, 'BOTTOMLEFT', 'TOPLEFT')
                   self.SplitStack = function(_, split)
+                    splitClickGuardUntil = GetTime() + 0.25
                     if SplitContainerItem then SplitContainerItem(rb, rs, split) end
                   end
                   return

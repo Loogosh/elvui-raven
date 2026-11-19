@@ -75,6 +75,7 @@ local flightPins = {}
 local instancePins = {}
 local overlay
 local overlayMode -- nil | 'flight' | 'ships'
+local questIconsHidden = false
 -- When viewing a dungeon/raid interior map opened from a pin.
 local instanceReturnMap -- uiMapID to restore on Back / right-click
 -- SetMapID fires OnMapChanged before GetMapID updates → don't wipe return mid-open.
@@ -958,6 +959,14 @@ function M:RavenMap_EnsureControls()
 		holder.dungeons = addCheck('showDungeons', T('Dungeons', 'Данжи'), 'LEFT', 'LEFT', 250)
 		holder.raids = addCheck('showRaids', T('Raids', 'Рейды'), 'LEFT', 'LEFT', 330)
 		holder.worldBosses = addCheck('showWorldBosses', T('World bosses', 'Ворлд-боссы'), 'LEFT', 'LEFT', 410)
+		-- Инвертированная галка: checked = иконки видны.
+		-- addCheck выше уже создаёт её с ключом hideAllIcons; переопределяем клик/синк.
+		-- (синк в OnShow правится ниже)
+		holder.hideIcons = addCheck('hideAllIcons', T('Show icons', 'Показать иконки'), 'RIGHT', 'RIGHT', -320)
+		holder.hideIcons:SetScript('OnClick', function(self)
+			conf().hideAllIcons = not self:GetChecked()
+			M:RavenMap_RefreshAll()
+		end)
 		holder.reveal = addCheck('revealUnexplored', T('Reveal unexplored', 'Раскрыть скрытые области'), 'RIGHT', 'RIGHT', -160)
 
 		holder:HookScript('OnShow', function(self)
@@ -968,6 +977,7 @@ function M:RavenMap_EnsureControls()
 			self.dungeons:SetChecked(c.showDungeons ~= false)
 			self.raids:SetChecked(c.showRaids ~= false)
 			self.worldBosses:SetChecked(c.showWorldBosses ~= false)
+			if self.hideIcons then self.hideIcons:SetChecked(not c.hideAllIcons) end
 		end)
 	end
 
@@ -979,6 +989,43 @@ function M:RavenMap_EnsureControls()
 	holder:SetPoint('TOPRIGHT', sc, 'BOTTOMRIGHT', -8, -2)
 	holder:SetFrameLevel(((map.BorderFrame and map.BorderFrame:GetFrameLevel()) or 0) + 50)
 	holder:Show()
+
+	-- Кнопка квестовых иконок в стиле Zoom Out
+	local qbtn = map.ElvRavenMapQuests
+	if not qbtn then
+		qbtn = CreateFrame('Button', nil, map, 'UIPanelButtonTemplate')
+		qbtn:SetSize(110, 20)
+		-- На месте прежней Hide Questie (справа сверху, слева от крестика).
+		local close = _G.WorldMapFrameCloseButton
+		if close then
+			qbtn:SetPoint('RIGHT', close, 'LEFT', -4, 0)
+		else
+			qbtn:SetPoint('TOPRIGHT', map, 'TOPRIGHT', -40, -8)
+		end
+		qbtn:SetFrameStrata(map:GetFrameStrata() or 'FULLSCREEN')
+		qbtn:SetFrameLevel(((map.BorderFrame and map.BorderFrame:GetFrameLevel()) or 0) + 60)
+		qbtn:SetText(T('Hide quests', 'Скрыть квесты'))
+		local Skins = E:GetModule('Skins', true)
+		if Skins and Skins.HandleButton then pcall(Skins.HandleButton, Skins, qbtn) end
+		qbtn:SetScript('OnClick', function() M:RavenMap_ToggleQuestIcons() end)
+		qbtn:SetScript('OnEnter', function(self)
+			GameTooltip:SetOwner(self, 'ANCHOR_TOP')
+			GameTooltip:AddLine(T('Show/hide Questie quest icons on the map', 'Показать/скрыть квестовые иконки Questie на карте'))
+			GameTooltip:Show()
+		end)
+		qbtn:SetScript('OnLeave', function() GameTooltip:Hide() end)
+		map.ElvRavenMapQuests = qbtn
+
+		-- Прячем некрасивую штатную Hide Questie: её роль играет наша кнопка.
+		local function hideQuestieToggle()
+			local qt = _G.Questie_Toggle
+			if qt then qt:Hide() end
+		end
+		hideQuestieToggle()
+		if map.HookScript then map:HookScript('OnShow', hideQuestieToggle) end
+	end
+
+
 end
 
 -- ---------------------------------------------------------------------------
@@ -1205,6 +1252,70 @@ function M:RavenMap_RefreshAll()
 	M:RavenMap_RefreshFlightPins()
 	M:RavenMap_RefreshTransportPins()
 	M:RavenMap_RefreshInstancePins()
+	if conf().hideAllIcons then M:RavenMap_SetIconsHidden(true) end
+	M:RavenMap_ApplyQuestIcons()
+	M:RavenMap_UpdateQuestButton()
+end
+
+function M:RavenMap_SetIconsHidden(hide)
+	conf().hideAllIcons = hide and true or false
+
+	if hide then
+		for _, pin in ipairs(flightPins) do pin:Hide() end
+		for _, pin in ipairs(transportPins) do pin:Hide() end
+		for _, pin in ipairs(instancePins) do pin:Hide() end
+	else
+		M:RavenMap_RefreshAll()
+	end
+	M:RavenMap_ApplyQuestIcons()
+	M:RavenMap_UpdateQuestButton()
+	local map = _G.WorldMapFrame
+	local cb = map and map.ElvRavenMapChecks and map.ElvRavenMapChecks.hideIcons
+	if cb then cb:SetChecked(not hide) end
+end
+
+function M:RavenMap_ApplyIconVisibility()
+	M:RavenMap_SetIconsHidden(not conf().hideAllIcons)
+end
+
+function M:RavenMap_ApplyQuestIcons()
+	local qq = _G.QuestieQuest
+	if not (qq and qq.ToggleNotes) and _G.QuestieLoader and _G.QuestieLoader.ImportModule then
+		local ok, mod = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, 'QuestieQuest')
+		if ok then qq = mod end
+	end
+	if not (qq and qq.ToggleNotes) then return end
+	local show = not (questIconsHidden or conf().hideAllIcons)
+
+	-- Questie решает, что скрывать, по Questie.db.char.enabled.
+	local Q = _G.Questie
+	if Q and Q.db and Q.db.char then Q.db.char.enabled = show end
+	pcall(qq.ToggleNotes, qq, show)
+
+	-- Добиваем оставшиеся видимые иконки (FakeHide не всех гасит).
+	if not show then
+		for i = 1, 6000 do
+			local f = _G['QuestieFrame' .. i]
+			if f and f:IsShown() then
+				if f.FakeHide then pcall(f.FakeHide, f) else f:Hide() end
+			end
+		end
+	else
+		-- ToggleNotes(true) вернёт свои; чужие карты Questie сам отфильтрует.
+	end
+end
+
+function M:RavenMap_UpdateQuestButton()
+	local map = _G.WorldMapFrame
+	local btn = map and map.ElvRavenMapQuests
+	if not btn then return end
+	btn:SetText((questIconsHidden or conf().hideAllIcons) and T('Show quests', 'Показать квесты') or T('Hide quests', 'Скрыть квесты'))
+end
+
+function M:RavenMap_ToggleQuestIcons()
+	questIconsHidden = not questIconsHidden
+	M:RavenMap_ApplyQuestIcons()
+	M:RavenMap_UpdateQuestButton()
 end
 
 -- Questie/HBD на Raven оставляет видимыми пины чужих UiMapID (напр. Northwind 5686
@@ -1223,7 +1334,88 @@ local function mapIsUnder(childID, ancestorID)
 	return false
 end
 
+-- Цвет иконки зависит от квеста: иконки одного квеста одного цвета,
+-- разные квесты получают разные цвета из палитры.
+local QUEST_PALETTE = {
+	{ 1.00, 0.35, 0.35 }, -- red
+	{ 0.40, 1.00, 0.40 }, -- green
+	{ 0.45, 0.65, 1.00 }, -- blue
+	{ 1.00, 0.90, 0.35 }, -- yellow
+	{ 0.45, 1.00, 1.00 }, -- cyan
+	{ 1.00, 0.50, 1.00 }, -- magenta
+	{ 1.00, 0.60, 0.30 }, -- orange
+	{ 0.75, 0.85, 1.00 }, -- pale blue
+}
+local questColorIndex = {}
+local questColorCount = 0
+
+local function colorForQuest(questID)
+	local idx = questColorIndex[questID]
+	if not idx then
+		questColorCount = questColorCount + 1
+		idx = ((questColorCount - 1) % #QUEST_PALETTE) + 1
+		questColorIndex[questID] = idx
+	end
+	return QUEST_PALETTE[idx]
+end
+
+local hoverQuestID
+local function setGlow(f, on)
+	if f.glowTexture then f.glowTexture:SetAlpha(on and 1 or 0) end
+end
+
+local function bindGlow(f)
+	if f._ravenGlowHooked then return end
+	f._ravenGlowHooked = true
+	f:HookScript('OnEnter', function(self)
+		local qid = self.data and (self.data.Id or (self.data.QuestData and self.data.QuestData.Id))
+		hoverQuestID = qid
+		for j = 1, 6000 do
+			local g = _G['QuestieFrame' .. j]
+			if g and g.data then
+				local gid = g.data.Id or (g.data.QuestData and g.data.QuestData.Id)
+				if gid == qid then setGlow(g, true) end
+			end
+		end
+	end)
+	f:HookScript('OnLeave', function()
+		hoverQuestID = nil
+		for j = 1, 6000 do
+			local g = _G['QuestieFrame' .. j]
+			if g then setGlow(g, false) end
+		end
+	end)
+end
+
+function M:RavenMap_ApplyIconTint()
+	for i = 1, 6000 do
+		local f = _G['QuestieFrame' .. i]
+		if f and f.texture and f.data then
+			local qid = f.data.Id or (f.data.QuestData and f.data.QuestData.Id)
+			local qtype = f.data.Type
+			if qid and qtype ~= 'available' and qtype ~= 'complete' then
+				local c = colorForQuest(qid)
+				f.texture:SetVertexColor(c[1], c[2], c[3])
+			else
+				f.texture:SetVertexColor(1, 1, 1)
+			end
+			-- фон-подсветка только у наведённого квеста
+			setGlow(f, qid ~= nil and qid == hoverQuestID)
+			bindGlow(f)
+		end
+	end
+end
+
 function M:RavenMap_HideForeignQuestiePins()
+	if conf().hideAllIcons or questIconsHidden then
+		for i = 1, 6000 do
+			local f = _G['QuestieFrame' .. i]
+			if f and f:IsShown() then
+				if f.FakeHide then pcall(f.FakeHide, f) else f:Hide() end
+			end
+		end
+		return
+	end
 	local map = _G.WorldMapFrame
 	if not (map and map.GetMapID) then return end
 	local cur = map:GetMapID()
@@ -1273,6 +1465,7 @@ function M:RavenMap_ScheduleQuestiePinCull()
 				return
 			end
 			M:RavenMap_HideForeignQuestiePins()
+			M:RavenMap_ApplyIconTint()
 		end)
 	end
 end
@@ -1341,6 +1534,7 @@ function M:RavenMap_Initialize()
 		showRaids = true,
 		showWorldBosses = true,
 		showZoneInfo = true,
+		hideAllIcons = false,
 	}
 	local c = E.global.general.ravenWorldMap
 	if c.revealUnexplored == nil then c.revealUnexplored = false end
@@ -1350,6 +1544,7 @@ function M:RavenMap_Initialize()
 	if c.showRaids == nil then c.showRaids = true end
 	if c.showWorldBosses == nil then c.showWorldBosses = true end
 	if c.showZoneInfo == nil then c.showZoneInfo = true end
+	if c.hideAllIcons == nil then c.hideAllIcons = false end
 	db = c
 
 	M:RavenMap_EnsureControls()
@@ -1370,6 +1565,78 @@ function M:RavenMap_Initialize()
 
 	local map = _G.WorldMapFrame
 	if map then
+		-- One extra zoom-in step past Blizzard max (~+35%). Same layerIndex as last stock level.
+		local EXTRA_ZOOM_MULT = 1.35
+		local function extendMaxZoom(sc)
+			if not (sc and type(sc.zoomLevels) == 'table' and #sc.zoomLevels > 0) then return end
+			local last = sc.zoomLevels[#sc.zoomLevels]
+			if not (last and last.scale) or last.elvRavenExtra then return end
+			sc.zoomLevels[#sc.zoomLevels + 1] = {
+				scale = last.scale * EXTRA_ZOOM_MULT,
+				layerIndex = last.layerIndex or 1,
+				elvRavenExtra = true,
+			}
+		end
+
+		-- Mouse-wheel zoom: force FULL mode (1=SMOOTH, 2=FULL, 3=NONE). Invalid modes mute the wheel.
+		local function ensureWheelZoom()
+			local sc = map.ScrollContainer
+			if not sc then return end
+			sc:EnableMouseWheel(true)
+			local full = _G.MAP_CANVAS_MOUSE_WHEEL_ZOOM_BEHAVIOR_FULL or 2
+			if sc.SetMouseWheelZoomMode then
+				sc:SetMouseWheelZoomMode(full)
+			else
+				sc.mouseWheelZoomMode = full
+			end
+			if sc.CreateZoomLevels and not sc.ElvRavenCreateZoomHook then
+				sc.ElvRavenCreateZoomHook = true
+				hooksecurefunc(sc, 'CreateZoomLevels', function(self)
+					extendMaxZoom(self)
+				end)
+			end
+			extendMaxZoom(sc)
+			if not sc.ElvRavenWheelZoom then
+				sc.ElvRavenWheelZoom = true
+				-- Zoom exactly under cursor; never below default (min) scale.
+				sc:SetScript('OnMouseWheel', function(self, delta)
+					local fullMode = _G.MAP_CANVAS_MOUSE_WHEEL_ZOOM_BEHAVIOR_FULL or 2
+					if self.SetMouseWheelZoomMode then
+						self:SetMouseWheelZoomMode(fullMode)
+					else
+						self.mouseWheelZoomMode = fullMode
+					end
+					extendMaxZoom(self)
+					if not self.InstantPanAndZoom or not self.GetCurrentZoomRange then return end
+					local nx, ny = 0.5, 0.5
+					if self.GetNormalizedCursorPosition then
+						local x, y = self:GetNormalizedCursorPosition()
+						if x and y then nx, ny = x, y end
+					end
+					local nextOut, nextIn = self:GetCurrentZoomRange()
+					local cur = self:GetCanvasScale() or 1
+					if delta > 0 then
+						if nextIn and nextIn > cur + 0.001 then
+							self:InstantPanAndZoom(nextIn, nx, ny)
+						end
+					else
+						if nextOut and nextOut < cur - 0.001 then
+							self:InstantPanAndZoom(nextOut, nx, ny)
+						end
+					end
+				end)
+			end
+		end
+
+		local function resetMapZoom()
+			local sc = map.ScrollContainer
+			if sc and sc.ResetZoom then
+				pcall(sc.ResetZoom, sc)
+			end
+		end
+
+		ensureWheelZoom()
+
 		-- M closed world map while flight/ships overlay was up → next open = player zone, not overlay.
 		local reopenPlayerZone = false
 		map:HookScript('OnHide', function()
@@ -1377,11 +1644,29 @@ function M:RavenMap_Initialize()
 				reopenPlayerZone = true
 				M:RavenMap_CloseOverlay()
 			end
+			-- Closing while on dungeon/raid interior leaves mapID stuck there → next M
+			-- opens with 0 flight/dungeon outdoor pins. Snap back to entrance / player zone.
+			local cur = map.GetMapID and map:GetMapID()
+			local ret = tonumber(M._ravenInstanceReturn or instanceReturnMap)
 			if instanceReturnMap then
 				instanceReturnMap = nil
+				M._ravenInstanceReturn = nil
 				M:RavenMap_UpdateInstanceBack()
 			end
+			if cur and stillOnOpenedInstance(cur) then
+				local dest = ret
+				if not (dest and C_Map.GetMapInfo(dest)) then
+					dest = C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit('player')
+				end
+				if dest and C_Map.GetMapInfo(dest) and map.SetMapID then
+					suppressInstanceReturnClear = true
+					map:SetMapID(dest)
+					suppressInstanceReturnClear = false
+				end
+			end
 			M:RavenMap_HideZonePlaque()
+			-- Next open starts zoomed out.
+			resetMapZoom()
 		end)
 		map:HookScript('OnShow', function()
 			if reopenPlayerZone then
@@ -1394,6 +1679,13 @@ function M:RavenMap_Initialize()
 					_G.SetMapToCurrentZone()
 				end
 			end
+			-- Rigid center: UIPanel + other frames must not shove the smaller map.
+			if E and E.UIParent then
+				map:ClearAllPoints()
+				map:SetPoint('CENTER', E.UIParent, 'CENTER', 0, 0)
+			end
+			ensureWheelZoom()
+			resetMapZoom()
 			M:RavenMap_EnsureControls()
 			M:RavenMap_EnsureTitle()
 			M:RavenMap_RefreshAll()
@@ -1453,3 +1745,22 @@ hooksecurefunc(M, 'Initialize', function()
 	if not E.private.general.worldMap then return end
 	M:RavenMap_Initialize()
 end)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

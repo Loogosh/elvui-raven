@@ -1,7 +1,7 @@
 ## Title: |cff1784d1ElvUI|r |cfd9b9b9bLibraries|r
 ## Notes: Libraries that power ElvUI
 ## Author: Elv, Simpy
-## Version: 14.01
+## Version: 14.02
 ## Interface: 11402
 ## OptionalDeps: LibHealComm-4.0
 ## X-oUF: ElvUF

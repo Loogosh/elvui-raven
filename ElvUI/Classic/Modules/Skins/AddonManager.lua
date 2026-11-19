@@ -504,6 +504,22 @@ function S:AddonList()
 		end
 
 		FauxScrollFrame_Update(_G.AddonListScrollFrame, numEntrys, maxShown, buttonHeight)
+
+		-- Stock: Okay → Reload UI when any addon enable state changed (or out-of-date toggle).
+		local okay = AddonList.OkayButton or _G.AddonListOkayButton
+		if okay and okay.SetText then
+			local changed = false
+			if type(_G.AddonList_HasAnyChanged) == 'function' then
+				changed = _G.AddonList_HasAnyChanged() and true or false
+			end
+			if changed then
+				okay:SetText(_G.RELOADUI or 'Reload')
+				AddonList.shouldReload = true
+			else
+				okay:SetText(_G.OKAY or 'Okay')
+				AddonList.shouldReload = false
+			end
+		end
 	end
 
 	AddonList:HookScript('OnShow', function()

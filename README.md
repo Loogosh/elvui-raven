@@ -1,6 +1,6 @@
 # ElvUI for Raven (Classic 1.14.2)
 
-Package: `ElvUI` + `ElvUI_Libraries` + `ElvUI_Options` · Interface **11402** · Version **14.01**
+Package: `ElvUI` + `ElvUI_Libraries` + `ElvUI_Options` · Interface **11402** · Version **14.02**
 
 ## About
 
@@ -24,3 +24,4 @@ Pull requests are welcome; an Issue first helps avoid duplicate work.
 ## Install
 
 Copy the package folders into `_classic_era_\Interface\AddOns`, then `/reload` (1.14.2).
+

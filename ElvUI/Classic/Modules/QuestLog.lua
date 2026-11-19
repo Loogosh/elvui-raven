@@ -35,12 +35,153 @@ local ClearCursor = ClearCursor
 local CursorHasItem = CursorHasItem
 local GetItemInfo = GetItemInfo
 
-local frame, listContent, listScroll, detailTitle, detailText, showBtn, rewardText
+local frame, listContent, listScroll, detailTitle, detailText, detailContent, showBtn, rewardText
 local rewardLabel, choiceLabel, rewardsHeader, rewardHost
-local rewardSlots, choiceSlots = {}, {}
+local rewardSlots, choiceSlots, objItemSlots = {}, {}, {}
+local objItemHost
 local rows, entries = {}, {}
+local MAX_OBJ_ITEM_SLOTS = 8
 local selectedIndex = 0
+local peerQuests = {}   -- [sender] = { [questID] = true }
+local commCount = 0
+local questCount, questHolders, broadcastQuests, onQuestComm
 local refreshDetail -- forward: selectQuestEntry calls it before the definition
+local shareBtn
+-- Collapsed headers omit child rows from GetQuestLogTitle → count would be 0.
+-- Cache last known per-zone totals; refill by a silent expand/collapse when missing.
+local headerCounts = {} -- [title] = number
+local suppressQuestLogRefresh = false
+
+local function stripRealm(name)
+	if type(name) ~= 'string' then return name end
+	if Ambiguate then return Ambiguate(name, 'none') end
+	return name:match('^([^-]+)') or name
+end
+
+-- Blizzard QuestLogFrame: IsUnitOnQuest(questLogIndex, "partyN") — no IsInGroup gate.
+-- Also scan raidN and IsUnitOnQuestByQuestID when present (Raven).
+local function partyHoldersByIndex(index, questID)
+	local names, seen = {}, {}
+	if not (index and index > 0) then return names end
+
+	local function addUnit(u)
+		if not u or (UnitIsUnit and UnitIsUnit(u, 'player')) then return end
+		if not UnitExists or not UnitExists(u) then return end
+		local has = false
+		if type(IsUnitOnQuest) == 'function' then
+			local ok, v = pcall(IsUnitOnQuest, index, u)
+			has = ok and v and true or false
+		end
+		if not has and questID and questID > 0 and type(IsUnitOnQuestByQuestID) == 'function' then
+			local ok, v = pcall(IsUnitOnQuestByQuestID, questID, u)
+			has = ok and v and true or false
+		end
+		if not has then return end
+		local nm = UnitName(u)
+		if nm and not seen[nm] then
+			seen[nm] = true
+			names[#names + 1] = nm
+		end
+	end
+
+	-- Stock path: party1..GetNumSubgroupMembers (or GetNumPartyMembers on older clients).
+	local pn = (GetNumSubgroupMembers and GetNumSubgroupMembers())
+		or (GetNumPartyMembers and GetNumPartyMembers())
+		or 0
+	for i = 1, pn do
+		addUnit('party' .. i)
+	end
+
+	-- Full raid (stock UI only checks the subgroup).
+	local rn = 0
+	if GetNumRaidMembers then
+		rn = GetNumRaidMembers() or 0
+	elseif IsInRaid and IsInRaid() and GetNumGroupMembers then
+		rn = GetNumGroupMembers() or 0
+	end
+	for i = 1, rn do
+		addUnit('raid' .. i)
+	end
+
+	return names
+end
+
+local function inGroupNow()
+	local n = (GetNumGroupMembers and GetNumGroupMembers())
+		or (GetNumRaidMembers and GetNumRaidMembers())
+		or (GetNumPartyMembers and GetNumPartyMembers())
+		or 0
+	if n and n > 0 then return true end
+	if IsInGroup and IsInGroup() then return true end
+	if IsInRaid and IsInRaid() then return true end
+	return false
+end
+
+function broadcastQuests()
+	if not inGroupNow() then return end
+	local ids = {}
+	for _, e in ipairs(entries) do
+		if not e.isHeader and e.questID and e.questID > 0 then ids[#ids + 1] = e.questID end
+	end
+	if #ids == 0 then return end
+	local channel = IsInRaid() and 'RAID' or 'PARTY'
+	pcall(SendAddonMessage, 'RQL1', table.concat(ids, ','), channel)
+end
+
+function onQuestComm(prefix, msg, sender)
+	if prefix ~= 'RQL1' or type(msg) ~= 'string' or not sender then return end
+	sender = stripRealm(sender)
+	if sender == UnitName('player') then return end
+	local set = {}
+	for id in msg:gmatch('%d+') do set[tonumber(id)] = true end
+	peerQuests[sender] = set
+	commCount = commCount + 1
+	if QL then QL.commCount = commCount end
+end
+
+function questCount(id, index)
+	-- Native party check (Blizzard/pfUI) + RQL1 peers, deduped by name.
+	local seen, n = {}, 1
+	local me = UnitName('player')
+	if me then seen[me] = true end
+	for _, nm in ipairs(partyHoldersByIndex(index, id)) do
+		if not seen[nm] then
+			seen[nm] = true
+			n = n + 1
+		end
+	end
+	if id then
+		for sender, set in pairs(peerQuests) do
+			local nm = stripRealm(sender)
+			if set[id] and nm and not seen[nm] then
+				seen[nm] = true
+				n = n + 1
+			end
+		end
+	end
+	return n
+end
+
+function questHolders(id, index)
+	local names = { UnitName('player') }
+	local seen = { [UnitName('player') or ''] = true }
+	for _, nm in ipairs(partyHoldersByIndex(index, id)) do
+		if not seen[nm] then
+			seen[nm] = true
+			names[#names + 1] = nm
+		end
+	end
+	if id then
+		for sender, set in pairs(peerQuests) do
+			local nm = stripRealm(sender)
+			if set[id] and nm and not seen[nm] then
+				seen[nm] = true
+				names[#names + 1] = nm
+			end
+		end
+	end
+	return names
+end
 
 -- Теги как в Questie (tooltip "(Elite)" / "(Dungeon)"): QuestieDB:GetQuestTagInfo
 -- + правки, где клиент врёт (709 Solution to Doom → Elite, не Dungeon).
@@ -362,33 +503,244 @@ local function refreshRavenMapPins()
 	end
 end
 
--- Журнал DIALOG+EnableMouse перекрывает карту: ПКМ/зум/пины не кликаются,
--- повторный Show «не открывает». Прячем журнал и поднимаем карту.
+-- Interior dungeon/raid uiMapIDs (ElvRavenMapInstanceUiMaps values).
+local function isInstanceInteriorMap(mapID)
+	mapID = tonumber(mapID)
+	local uiMaps = _G.ElvRavenMapInstanceUiMaps
+	if not (mapID and uiMaps) then return false end
+	for _, id in pairs(uiMaps) do
+		if id == mapID then return true end
+	end
+	return false
+end
+
+local function entranceZoneForInstanceUiMap(instUiMap)
+	instUiMap = tonumber(instUiMap)
+	local uiMaps = _G.ElvRavenMapInstanceUiMaps
+	local list = _G.ElvRavenMapInstances
+	if not (instUiMap and uiMaps and list) then return nil end
+	local key
+	for k, id in pairs(uiMaps) do
+		if id == instUiMap then key = k break end
+	end
+	if not key then return nil end
+	for _, e in ipairs(list) do
+		if e[5] == key and e[1] and C_Map.GetMapInfo(e[1]) then
+			return e[1]
+		end
+	end
+	return nil
+end
+
+-- After Show→close, WorldMapFrame often stays on instance uiMap (0 flights/dungeons)
+-- or FULLSCREEN_DIALOG breaks UIPanel. Restore outdoor mapID on Hide.
+local pendingRestoreMapID = nil
+local mapHideHooked = false
+
+local function hookMapRestoreOnHide()
+	if mapHideHooked then return end
+	local wm = _G.WorldMapFrame
+	if not (wm and wm.HookScript) then return end
+	mapHideHooked = true
+	wm:HookScript('OnHide', function(self)
+		local restore = pendingRestoreMapID
+		pendingRestoreMapID = nil
+		if not restore then return end
+		if not (self.SetMapID and C_Map and C_Map.GetMapInfo(restore)) then return end
+		local WM = E:GetModule('WorldMap', true)
+		if WM then
+			WM._ravenInstanceReturn = nil
+		end
+		pcall(self.SetMapID, self, restore)
+	end)
+end
+
+-- Show opens the map on top of the quest log (do not close the log).
+-- ESC: map first (quest stays), second ESC closes quest — via UISpecialFrames gate.
+local pendingReturnToQuestLog = false
+local questMapHideHooked = false
+local questEscSuppressed = false
+
+local function setQuestLogEscClosable(enabled)
+	if type(UISpecialFrames) ~= 'table' then return end
+	if enabled then
+		questEscSuppressed = false
+		for _, name in ipairs(UISpecialFrames) do
+			if name == 'ElvUI_QuestLog' then return end
+		end
+		table.insert(UISpecialFrames, 'ElvUI_QuestLog')
+	else
+		questEscSuppressed = true
+		for i = #UISpecialFrames, 1, -1 do
+			if UISpecialFrames[i] == 'ElvUI_QuestLog' then
+				table.remove(UISpecialFrames, i)
+			end
+		end
+	end
+end
+
+-- CloseWindows: HideUIPanel(map) → OnHide → CloseSpecialWindows (same ESC).
+-- Keep quest out of UISpecialFrames for that synchronous CloseSpecialWindows call.
+local closeSpecialHooked = false
+local function hookCloseSpecialWindows()
+	if closeSpecialHooked then return end
+	if type(_G.CloseSpecialWindows) ~= 'function' then return end
+	closeSpecialHooked = true
+	local orig = _G.CloseSpecialWindows
+	_G.CloseSpecialWindows = function(...)
+		if questEscSuppressed then
+			setQuestLogEscClosable(false)
+		end
+		return orig(...)
+	end
+end
+
+local function extendMapMaxZoom(sc)
+	-- One extra zoom-in step past stock max (~+35%).
+	if not (sc and type(sc.zoomLevels) == 'table' and #sc.zoomLevels > 0) then return end
+	local last = sc.zoomLevels[#sc.zoomLevels]
+	if not (last and last.scale) or last.elvRavenExtra then return end
+	sc.zoomLevels[#sc.zoomLevels + 1] = {
+		scale = last.scale * 1.35,
+		layerIndex = last.layerIndex or 1,
+		elvRavenExtra = true,
+	}
+end
+
+local function ensureMapWheelZoom(wm, resetZoom)
+	local sc = wm and wm.ScrollContainer
+	if not sc then return end
+	sc:EnableMouseWheel(true)
+	local full = _G.MAP_CANVAS_MOUSE_WHEEL_ZOOM_BEHAVIOR_FULL or 2
+	if sc.SetMouseWheelZoomMode then
+		sc:SetMouseWheelZoomMode(full)
+	else
+		sc.mouseWheelZoomMode = full
+	end
+	extendMapMaxZoom(sc)
+	if not sc.ElvQLWheelZoom then
+		sc.ElvQLWheelZoom = true
+		-- Zoom exactly under cursor via InstantPanAndZoom + GetNormalizedCursorPosition
+		-- (ElvUI RawHooks GetCursorPosition for smaller-map scale — do not re-derive coords).
+		sc:SetScript('OnMouseWheel', function(self, delta)
+			local fullMode = _G.MAP_CANVAS_MOUSE_WHEEL_ZOOM_BEHAVIOR_FULL or 2
+			if self.SetMouseWheelZoomMode then
+				self:SetMouseWheelZoomMode(fullMode)
+			else
+				self.mouseWheelZoomMode = fullMode
+			end
+			extendMapMaxZoom(self)
+			if not self.InstantPanAndZoom or not self.GetCurrentZoomRange then return end
+			local nx, ny = 0.5, 0.5
+			if self.GetNormalizedCursorPosition then
+				local x, y = self:GetNormalizedCursorPosition()
+				if x and y then nx, ny = x, y end
+			end
+			local nextOut, nextIn = self:GetCurrentZoomRange()
+			local cur = self:GetCanvasScale() or 1
+			if delta > 0 then
+				if nextIn and nextIn > cur + 0.001 then
+					self:InstantPanAndZoom(nextIn, nx, ny)
+				end
+			else
+				-- Do not zoom out past the default (min) scale.
+				if nextOut and nextOut < cur - 0.001 then
+					self:InstantPanAndZoom(nextOut, nx, ny)
+				end
+			end
+		end)
+	end
+	if resetZoom and sc.ResetZoom then
+		pcall(sc.ResetZoom, sc)
+	end
+end
+
+local function pinWorldMapFrame(wm)
+	-- Keep smaller world map rigidly centered (UIPanel + quest log can shove it).
+	if not (wm and E and E.UIParent) then return end
+	wm:ClearAllPoints()
+	wm:SetPoint('CENTER', E.UIParent, 'CENTER', 0, 0)
+end
+
+local function hookQuestLogReturnOnMapHide()
+	if questMapHideHooked then return end
+	local wm = _G.WorldMapFrame
+	if not (wm and wm.HookScript) then return end
+	questMapHideHooked = true
+	wm:HookScript('OnHide', function()
+		-- CloseWindows order: HideUIPanel(map) → OnHide → CloseSpecialWindows.
+		-- Re-adding ElvUI_QuestLog here makes the same ESC close the quest log too.
+		-- Defer ESC restore to the next frame.
+		local returnQL = pendingReturnToQuestLog
+		pendingReturnToQuestLog = false
+		local function afterEsc()
+			setQuestLogEscClosable(true)
+			if returnQL and frame and not frame:IsShown() then
+				frame:Show()
+			end
+		end
+		if _G.C_Timer and _G.C_Timer.After then
+			_G.C_Timer.After(0, afterEsc)
+		else
+			afterEsc()
+		end
+	end)
+	wm:HookScript('OnShow', function()
+		-- Any time map + quest log are both up, first ESC must close map only.
+		if frame and frame:IsShown() then
+			setQuestLogEscClosable(false)
+		end
+	end)
+end
+
 local function openWorldMapAt(mapID, pctX, pctY)
 	-- pctX/pctY: 0..1 (доля холста), не проценты Questie.
 	mapID = resolveUiMapID(mapID)
 	if not mapID then return false end
 
-	if frame and frame:IsShown() then
-		frame:Hide()
-	end
-
 	local wm = _G.WorldMapFrame
 	if not wm then return false end
+
+	-- Keep quest log open; suppress its ESC while the map is up.
+	if frame and frame:IsShown() then
+		pendingReturnToQuestLog = true
+		setQuestLogEscClosable(false)
+		hookQuestLogReturnOnMapHide()
+	end
+
+	hookMapRestoreOnHide()
+	local prev = wm.GetMapID and wm:GetMapID()
+	if prev and not isInstanceInteriorMap(prev) and C_Map.GetMapInfo(prev) then
+		pendingRestoreMapID = prev
+	elseif type(C_Map) == 'table' and C_Map.GetBestMapForUnit then
+		pendingRestoreMapID = C_Map.GetBestMapForUnit('player') or prev
+	else
+		pendingRestoreMapID = prev
+	end
 
 	if type(ShowUIPanel) == 'function' then
 		pcall(ShowUIPanel, wm)
 	elseif wm.Show then
 		pcall(wm.Show, wm)
 	end
+	-- ShowUIPanel can hide DIALOG frames; keep quest log open under the map.
+	if pendingReturnToQuestLog and frame and not frame:IsShown() then
+		frame:Show()
+	end
+	if pendingReturnToQuestLog then
+		setQuestLogEscClosable(false)
+	end
+	-- Above quest log for clicks; do not let UIPanel shove the frame.
+	if wm.SetFrameStrata then
+		pcall(wm.SetFrameStrata, wm, 'FULLSCREEN')
+	end
+	pinWorldMapFrame(wm)
 
-	-- Поверх журнала / других DIALOG; клики должны идти в карту.
-	if wm.SetFrameStrata then pcall(wm.SetFrameStrata, wm, 'FULLSCREEN_DIALOG') end
-	if wm.SetFrameLevel then pcall(wm.SetFrameLevel, wm, 100) end
-	if wm.EnableMouse then pcall(wm.EnableMouse, wm, true) end
-	if wm.EnableMouseWheel then pcall(wm.EnableMouseWheel, wm, true) end
-
-	if wm.SetMapID then
+	local WM = E:GetModule('WorldMap', true)
+	if isInstanceInteriorMap(mapID) and WM and type(WM.RavenMap_OpenInstanceMap) == 'function' then
+		local ret = entranceZoneForInstanceUiMap(mapID) or pendingRestoreMapID
+		WM:RavenMap_OpenInstanceMap(mapID, ret)
+	elseif wm.SetMapID then
 		-- Повторный Show на ту же зону: SetMapID иногда no-op — сброс через текущую.
 		local cur = wm.GetMapID and wm:GetMapID()
 		if cur == mapID and type(C_Map) == 'table' and C_Map.GetBestMapForUnit then
@@ -400,26 +752,83 @@ local function openWorldMapAt(mapID, pctX, pctY)
 		pcall(wm.SetMapID, wm, mapID)
 	end
 
-	if pctX and pctY and wm.SetScrollChildPosition then
-		pcall(function()
-			local canvas = wm.GetCanvas and wm:GetCanvas()
-			if not canvas then return end
-			local w, h = canvas:GetWidth(), canvas:GetHeight()
-			if w and h and w > 0 and h > 0 then
-				wm:SetScrollChildPosition(canvas, pctX * w, pctY * h)
-			end
-		end)
+	-- Wheel zoom + default zoomed-out after SetMapID (zoom levels recreate).
+	ensureMapWheelZoom(wm, true)
+	pinWorldMapFrame(wm)
+
+	-- Focus quest point without SetScrollChildPosition (nil on this client).
+	if pctX and pctY then
+		local sc = wm.ScrollContainer
+		if sc and sc.InstantPanAndZoom then
+			local minS = (sc.GetScaleForMinZoom and sc:GetScaleForMinZoom()) or 1
+			pcall(sc.InstantPanAndZoom, sc, minS, pctX, pctY)
+		end
 	end
 
 	-- Полётки/корабли Raven пересобираются после смены mapID.
 	if _G.C_Timer and _G.C_Timer.After then
-		_G.C_Timer.After(0, refreshRavenMapPins)
+		_G.C_Timer.After(0, function()
+			refreshRavenMapPins()
+			-- Re-assert wheel mode only (do not ResetZoom — user may already be zooming).
+			ensureMapWheelZoom(wm, false)
+		end)
 	else
 		refreshRavenMapPins()
 	end
 	return true
 end
 
+-- Кружок-подсветка точки на карте (Show).
+local mapRing
+local function showMapRing(mapID, pctX, pctY)
+	local wm = _G.WorldMapFrame
+	if not (wm and wm.GetCanvas and wm:IsShown()) then
+		if mapRing then mapRing:Hide() end
+		return
+	end
+	local canvas = wm:GetCanvas()
+	if not canvas then return end
+	-- прятать кольцо при закрытии карты
+	if not wm._ravenRingHooked then
+		wm._ravenRingHooked = true
+		wm:HookScript('OnHide', function() if mapRing then mapRing:Hide() end end)
+	end
+	-- Круг убираем и при Zoom Out.
+	if not wm._ravenRingZoomHooked then
+		wm._ravenRingZoomHooked = true
+		local zoom = _G.WorldMapZoomOutButton
+		if zoom then
+			zoom:HookScript('OnClick', function() if mapRing then mapRing:Hide() end end)
+		end
+	end
+
+	if not mapRing then
+		mapRing = CreateFrame('Frame', nil, wm)
+		mapRing:SetSize(64, 64)
+		mapRing:SetFrameStrata(wm:GetFrameStrata() or 'FULLSCREEN')
+		mapRing:SetFrameLevel((wm:GetFrameLevel() or 0) + 300)
+		mapRing.tex = mapRing:CreateTexture(nil, 'OVERLAY')
+		mapRing.tex:SetAllPoints()
+		mapRing.tex:SetTexture('Interface\\AddOns\\ElvUI\\Core\\Media\\Textures\\RavenRing')
+		mapRing.tex:SetVertexColor(1, 0.2, 0.2, 1)
+		mapRing.tex:SetBlendMode('ADD')
+		mapRing.elapsed = 0
+		mapRing:SetScript('OnUpdate', function(self, dt)
+			self.elapsed = (self.elapsed or 0) + dt
+			if self.elapsed > 8 then self:Hide() return end
+			self.tex:SetAlpha(0.55 + 0.35 * math.abs(math.sin(self.elapsed * 2)))
+		end)
+	end
+
+	mapRing:SetParent(wm)
+	mapRing:SetFrameStrata(wm:GetFrameStrata() or 'FULLSCREEN')
+	mapRing:SetFrameLevel((wm:GetFrameLevel() or 0) + 300)
+	mapRing:ClearAllPoints()
+	mapRing:SetPoint('CENTER', canvas, 'TOPLEFT', (pctX or 0.5) * (canvas:GetWidth() or 1), -(pctY or 0.5) * (canvas:GetHeight() or 1))
+	mapRing.elapsed = 0
+	mapRing.tex:SetAlpha(0.6)
+	mapRing:Show()
+end
 -- Резервный показ по SQL-данным, когда Questie нет/молчит.
 -- d.z = areaId (WorldMapArea); на карту отдаём только uiMapID.
 local function showSql(questID)
@@ -441,7 +850,9 @@ local function showSql(questID)
 
 	local uiMap = resolveUiMapID(areaId)
 	if not uiMap then return false end
-	return openWorldMapAt(uiMap, pctX, pctY)
+	local ok = openWorldMapAt(uiMap, pctX, pctY)
+	if ok then showMapRing(uiMap, pctX, pctY) end
+	return ok
 end
 
 local function showOnMap()
@@ -485,8 +896,11 @@ local function showOnMap()
 
 	local pctX = target.x and (target.x / 100) or nil
 	local pctY = target.y and (target.y / 100) or nil
-	if not openWorldMapAt(target.UiMapID, pctX, pctY) then
+	local opened = openWorldMapAt(target.UiMapID, pctX, pctY)
+	if not opened then
 		E:Print('Quest Log: не удалось открыть карту.')
+	else
+		showMapRing(target.UiMapID, pctX, pctY)
 	end
 end
 
@@ -520,6 +934,70 @@ local function readEntries()
 	end
 	return out
 end
+
+-- Peek child count for a collapsed header without leaving it expanded.
+local function peekCollapsedHeaderCount(headerIndex)
+	if not (headerIndex and _G.ExpandQuestHeader and _G.CollapseQuestHeader) then return 0 end
+	suppressQuestLogRefresh = true
+	pcall(_G.ExpandQuestHeader, headerIndex)
+	local count = 0
+	local ok, num = pcall(GetNumQuestLogEntries)
+	if ok and num then
+		for j = headerIndex + 1, num do
+			local t = { pcall(GetQuestLogTitle, j) }
+			if not (t[1] and t[2]) then break end
+			if t[5] == true then break end
+			count = count + 1
+		end
+	end
+	pcall(_G.CollapseQuestHeader, headerIndex)
+	suppressQuestLogRefresh = false
+	return count
+end
+
+local function countQuestsUnderHeader(entriesList, headerPos)
+	local count = 0
+	for j = headerPos + 1, #entriesList do
+		if entriesList[j].isHeader then break end
+		count = count + 1
+	end
+	return count
+end
+
+local function questKind(questID, index)
+	-- Возвращает тип целей: kill | loot | use | mixed | nil
+	local types = {}
+	local CQL = _G.C_QuestLog
+	if CQL and CQL.GetQuestObjectives and questID and questID > 0 then
+		local ok, objs = pcall(CQL.GetQuestObjectives, questID)
+		if ok and type(objs) == 'table' then
+			for _, o in ipairs(objs) do
+				if o.type then types[o.type] = true end
+			end
+		end
+	end
+	if not next(types) and index then
+		local n = (type(GetNumQuestLeaderBoards) == 'function') and select(2, pcall(GetNumQuestLeaderBoards)) or 0
+		for i = 1, (tonumber(n) or 0) do
+			local _, otype = GetQuestLogLeaderBoard(i, index)
+			if otype then types[otype] = true end
+		end
+	end
+	local kill, loot, use = types.monster or types.kill, types.item, types.object
+	if kill and loot then return 'mixed' end
+	if kill then return 'kill' end
+	if loot then return 'loot' end
+	if use then return 'use' end
+	if next(types) then return 'mixed' end
+	return nil
+end
+
+local KIND_COLORS = {
+	kill  = { 0.45, 0.10, 0.10, 0.16 },
+	loot  = { 0.12, 0.24, 0.45, 0.16 },
+	use   = { 0.12, 0.35, 0.14, 0.16 },
+	mixed = { 0.32, 0.16, 0.42, 0.16 },
+}
 
 local function levelColor(level)
 	if type(GetQuestDifficultyColor) == 'function' and level and level > 0 then
@@ -569,6 +1047,18 @@ local function refreshList()
 
 	entries = readEntries()
 
+	-- Fill cache for collapsed zones (client hides children → walk count is 0).
+	local needReread = false
+	for i, e in ipairs(entries) do
+		if e.isHeader and e.collapsed and e.title and headerCounts[e.title] == nil then
+			headerCounts[e.title] = peekCollapsedHeaderCount(e.index)
+			needReread = true
+		end
+	end
+	if needReread then
+		entries = readEntries()
+	end
+
 	-- Держим выбор по questID (индексы плывут при collapse/expand и апдейтах лога).
 	selectedIndex = 0
 	if QL.selectedQuestID and QL.selectedQuestID ~= 0 then
@@ -610,6 +1100,11 @@ local function refreshList()
 			hl:SetVertexColor(1, 1, 1, 0.10)
 			hl:Hide()
 			row.hl = hl
+			local kindBg = row:CreateTexture(nil, 'BACKGROUND')
+			kindBg:SetAllPoints()
+			kindBg:SetTexture((E.media and E.media.normTex) or 'Interface\\Buttons\\WHITE8X8')
+			kindBg:Hide()
+			row.kindBg = kindBg
 			row.txt = row:CreateFontString(nil, 'OVERLAY')
 			row.txt:SetFont(font(), FONT_SMALL, 'OUTLINE')
 			row.txt:SetJustifyH('LEFT')
@@ -649,7 +1144,24 @@ local function refreshList()
 
 				selectQuestEntry(entry)
 			end)
-			rows[i] = row
+			row:SetScript('OnEnter', function(self)
+				local e = self.entry
+				if not e or e.isHeader then return end
+				GameTooltip:SetOwner(self, 'ANCHOR_RIGHT')
+				GameTooltip:AddLine(tostring(e.title or '?'), 1, 1, 1)
+				local n = questCount(e.questID, e.index)
+				if n > 1 then
+					GameTooltip:AddLine(('Shared by %d party members'):format(n), 1, 0.82, 0)
+					local holders = questHolders(e.questID, e.index)
+					if #holders > 1 then
+						GameTooltip:AddLine(table.concat(holders, ', '), 0.7, 0.7, 0.7)
+					end
+				else
+					GameTooltip:AddLine('Only you have this quest', 0.7, 0.7, 0.7)
+				end
+				GameTooltip:Show()
+			end)
+			row:SetScript('OnLeave', function() GameTooltip:Hide() end)			rows[i] = row
 		end
 
 		row.entry = e
@@ -659,17 +1171,23 @@ local function refreshList()
 		row:Show()
 		y = y + 18 + 2
 		row.hl:SetShown(selectedIndex == e.index)
+		-- фон по типу цели больше не используем: цвет даёт иконка на карте
+		row.kindBg:Hide()
 
 		if e.isHeader then
-			-- сколько квестов внутри этой зоны
-			local count = 0
-			for j = i + 1, #entries do
-				if entries[j].isHeader then break end
-				count = count + 1
+			-- Children are omitted from the log while collapsed → use cache then.
+			local count = countQuestsUnderHeader(entries, i)
+			local key = tostring(e.title or '?')
+			if count > 0 then
+				headerCounts[key] = count
+			elseif e.collapsed then
+				count = headerCounts[key] or 0
+			else
+				headerCounts[key] = 0
 			end
 			local arrow = e.collapsed and '+' or '-'
 			row.txt:SetTextColor(1, 1, 1)
-			row.txt:SetFormattedText('%s %s  (%d)', arrow, tostring(e.title or '?'), count)
+			row.txt:SetFormattedText('%s %s  (%d)', arrow, key, count)
 		else
 			local r, g, b = levelColor(e.level)
 			local tracked = isTracked(e.questID)
@@ -677,13 +1195,15 @@ local function refreshList()
 			local prefix = tracked and '|cff59bf59*|r ' or '  '
 			-- уровень белый, название — цветом сложности
 			local lvl = ('|cffffffff%2d|r'):format(e.level or 0)
+			local n = questCount(e.questID, e.index)
+			local shared = n > 1 and ('|cffffd100[%d]|r '):format(n) or ''
 			local name = ('|cff%02x%02x%02x%s|r'):format(r * 255, g * 255, b * 255, title)
 			name = name .. questTagSuffix(e.tag, e.questID)
 			if e.complete then
-				name = name .. ' |cff59bf59(Compite)|r'
+				name = name .. ' |cff59bf59(Complete)|r'
 			end
 			row.txt:SetTextColor(1, 1, 1)
-			row.txt:SetFormattedText('%s%s %s', prefix, lvl, name)
+			row.txt:SetFormattedText('%s%s%s %s', prefix, shared, lvl, name)
 		end
 	end
 
@@ -702,6 +1222,9 @@ local function refreshList()
 	local total = 0
 	for _, e in ipairs(entries) do if not e.isHeader then total = total + 1 end end
 	frame.count:SetFormattedText('Quests: %d/25', total)
+
+	-- Broadcast after entries are built (empty list on PEW otherwise).
+	pcall(broadcastQuests)
 end
 
 --------------------------------------------------------------------------------
@@ -782,6 +1305,109 @@ local function fillSlot(btn, info, anchor, x)
 		btn.link = link
 	end
 	btn:Show()
+end
+
+-- Item objectives for the selected quest (Questie objectives[3] + log otype "item").
+local function collectObjectiveItems(questID, index)
+	local list, seen = {}, {}
+
+	local function push(itemID, count)
+		itemID = tonumber(itemID)
+		if not itemID or itemID <= 0 or seen[itemID] then return end
+		seen[itemID] = true
+		local name, link, texture
+		if GetItemInfo then
+			local n, l, _, _, _, _, _, _, _, icon = GetItemInfo(itemID)
+			name, link, texture = n, l, icon
+		end
+		if (not texture or texture == '') and GetItemIcon then
+			texture = GetItemIcon(itemID)
+		end
+		list[#list + 1] = {
+			itemID = itemID,
+			name = name,
+			link = link,
+			texture = texture,
+			count = count or 1,
+		}
+	end
+
+	-- Questie: objectives[3] = item objective rows { {itemId, ...}, ... }
+	local Q = questieDB()
+	if Q and questID and questID > 0 and type(Q.QueryQuestSingle) == 'function' then
+		local ok, objs = pcall(Q.QueryQuestSingle, questID, 'objectives')
+		if ok and type(objs) == 'table' and type(objs[3]) == 'table' then
+			for _, row in pairs(objs[3]) do
+				if type(row) == 'table' then
+					push(row[1], nil)
+				end
+			end
+		end
+		if type(Q.GetQuest) == 'function' then
+			local okq, q = pcall(Q.GetQuest, Q, questID)
+			if okq and type(q) == 'table' and type(q.ObjectiveData) == 'table' then
+				for _, od in pairs(q.ObjectiveData) do
+					if type(od) == 'table' and od.Type == 'item' then
+						push(od.Id, nil)
+					end
+				end
+			end
+		end
+	end
+
+	-- Match leaderboard counts onto known item IDs by name; discover ids if Questie missed.
+	if index and index > 0 and type(GetNumQuestLeaderBoards) == 'function' then
+		local okn, num = pcall(GetNumQuestLeaderBoards)
+		num = (okn and num) or 0
+		for i = 1, num do
+			local ok, text, otype, finished, done, required = pcall(GetQuestLogLeaderBoard, i, index)
+			if ok and otype == 'item' and type(text) == 'string' then
+				local need = tonumber(required)
+				local have = tonumber(done)
+				if not need then
+					local a, b = text:match('(%d+)%s*/%s*(%d+)')
+					have, need = tonumber(a), tonumber(b)
+				end
+				local objName = text:match('^([^:]+)') or text
+				objName = objName:gsub('%s+$', '')
+				local matched
+				for _, info in ipairs(list) do
+					if info.name and info.name == objName then
+						info.count = need or info.count or 1
+						matched = true
+						break
+					end
+				end
+				-- No Questie hit: still show a slot if we can resolve the name later via existing ids only.
+				if not matched and #list == 0 and objName ~= '' then
+					-- keep text-only fallback out; icons need an id
+				end
+			end
+		end
+	end
+
+	return list
+end
+
+local function layoutObjectiveItemSlots(items)
+	if not objItemHost then return 0 end
+	ensureSlots(objItemSlots, objItemHost, MAX_OBJ_ITEM_SLOTS, 'ObjItem')
+	clearSlots(objItemSlots)
+	if not items or #items == 0 then
+		objItemHost:SetHeight(1)
+		objItemHost:Hide()
+		return 0
+	end
+	local x = 0
+	for i = 1, math.min(#items, MAX_OBJ_ITEM_SLOTS) do
+		fillSlot(objItemSlots[i], items[i], objItemHost, x)
+		objItemSlots[i]:ClearAllPoints()
+		objItemSlots[i]:SetPoint('TOPLEFT', objItemHost, 'TOPLEFT', x, 0)
+		x = x + SLOT + SLOT_GAP
+	end
+	objItemHost:SetHeight(SLOT)
+	objItemHost:Show()
+	return SLOT + 6
 end
 
 local function collectRewardItems(questID)
@@ -920,7 +1546,7 @@ refreshDetail = function()
 	local index = selectedIndex
 	if not index or index == 0 then
 		detailTitle:SetText('')
-		detailText:SetText('|cff8c8c94Выберите задание слева.|r')
+		detailText:SetText('|cff8c8c94Select a quest on the left.|r')
 		if rewardText then rewardText:Hide() end
 		if rewardHost then rewardHost:Hide() end
 		if rewardLabel then rewardLabel:Hide() end
@@ -928,6 +1554,8 @@ refreshDetail = function()
 		if rewardsHeader then rewardsHeader:Hide() end
 		clearSlots(rewardSlots)
 		clearSlots(choiceSlots)
+		layoutObjectiveItemSlots(nil)
+		if shareBtn then shareBtn:Disable() end
 		return
 	end
 	local t = { pcall(GetQuestLogTitle, index) }
@@ -943,10 +1571,12 @@ refreshDetail = function()
 	titleLine = titleLine .. questTagSuffix(t[4], qid)
 	detailTitle:SetText(titleLine)
 
-	local out = {}
+	local out, objOnly = {}, {}
 	local desc, objectives = GetQuestLogQuestText()
 	if objectives and objectives ~= '' then
-		out[#out + 1] = '|cffe6b333' .. objectives .. '|r'
+		local line = '|cffe6b333' .. objectives .. '|r'
+		out[#out + 1] = line
+		objOnly[#objOnly + 1] = line
 	end
 
 	local n = 0
@@ -956,27 +1586,63 @@ refreshDetail = function()
 	end
 	if n > 0 then
 		out[#out + 1] = ''
+		objOnly[#objOnly + 1] = ''
 		for i = 1, n do
-			local ok, text, _, finished, done, required = pcall(GetQuestLogLeaderBoard, i, index)
+			local ok, text, otype, finished, done, required = pcall(GetQuestLogLeaderBoard, i, index)
 			if ok and text then
 				local line = tostring(text)
 				if required and required > 0 then line = line .. (' (%d/%d)'):format(done or 0, required) end
-				if finished then line = line .. ' |cff59bf59(Compite)|r' end
+				if finished then line = line .. ' |cff59bf59(Complete)|r' end
 				out[#out + 1] = line
+				objOnly[#objOnly + 1] = line
 			end
 		end
+	end
+
+	-- Measure objectives block height, then place item icons under that list.
+	detailText:SetText(table.concat(objOnly, '\n'))
+	local objH = detailText:GetStringHeight() or 0
+	local objItems = collectObjectiveItems(qid, index)
+	local objBlock = layoutObjectiveItemSlots(objItems)
+	if objItemHost then
+		objItemHost:ClearAllPoints()
+		objItemHost:SetPoint('TOPLEFT', detailText, 'TOPLEFT', 0, -(objH + 6))
 	end
 
 	-- как в pfQuest: явный заголовок Description, потом текст
 	if desc and desc ~= '' then
 		out[#out + 1] = ''
+		-- Spacer so Description starts below the icon row (~12px per blank line).
+		if objBlock > 0 then
+			local need = math.ceil((objBlock + 10) / 12)
+			for _ = 1, need do
+				out[#out + 1] = ' '
+			end
+		end
 		out[#out + 1] = '|cffffd200Description|r'
 		out[#out + 1] = ''
 		out[#out + 1] = desc
 	end
 
 	detailText:SetText(table.concat(out, '\n'))
-	detailText:GetParent():SetHeight(detailText:GetStringHeight() + 4)
+	local textH = detailText:GetStringHeight() or 0
+	local totalH = math.max(textH, objH + objBlock + 8) + 4
+	if detailContent then
+		detailContent:SetHeight(math.max(totalH, 1))
+	else
+		detailText:GetParent():SetHeight(math.max(totalH, 1))
+	end
+
+	-- Enable Share when the client says this quest is pushable.
+	if shareBtn then
+		SelectQuestLogEntry(index)
+		local okPush, canPush = pcall(GetQuestLogPushable)
+		if okPush and canPush then
+			shareBtn:Enable()
+		else
+			shareBtn:Disable()
+		end
+	end
 
 	local questID = tonumber(t[9]) or 0
 	local lines = {}
@@ -1150,17 +1816,23 @@ function QL:Create()
 	-- запас снизу под Rewards + 1–2 подписи + слоты
 	dscroll:SetPoint('BOTTOMRIGHT', -22, 120)
 
-	local dcontent = CreateFrame('Frame', nil, dscroll)
-	dcontent:SetSize(320, 1)
-	dscroll:SetScrollChild(dcontent)
+	detailContent = CreateFrame('Frame', nil, dscroll)
+	detailContent:SetSize(320, 1)
+	dscroll:SetScrollChild(detailContent)
 
-	detailText = dcontent:CreateFontString(nil, 'OVERLAY')
+	detailText = detailContent:CreateFontString(nil, 'OVERLAY')
 	detailText:SetFont(font(), FONT_SMALL, 'OUTLINE')
 	detailText:SetJustifyH('LEFT')
 	detailText:SetWordWrap(true)
 	detailText:SetNonSpaceWrap(true)
 	detailText:SetPoint('TOPLEFT', 2, -2)
 	detailText:SetWidth(310)
+
+	-- Required objective item icons (from Questie), under the objective list.
+	objItemHost = CreateFrame('Frame', nil, detailContent)
+	objItemHost:SetPoint('TOPLEFT', detailText, 'TOPLEFT', 0, -20)
+	objItemHost:SetSize(310, SLOT)
+	objItemHost:Hide()
 
 	-- нижние кнопки: Abandon / Share
 	local footer = CreateFrame('Frame', nil, frame)
@@ -1190,13 +1862,22 @@ function QL:Create()
 		end
 	end)
 
-	local share = elvButton(footer, 'Share', 70)
-	share:SetPoint('LEFT', abandon, 'RIGHT', 4, 0)
-	share:SetScript('OnClick', function()
-		local idx = GetQuestLogSelection()
-		if idx and idx > 0 and _G.QuestLogPushQuest then
-			SelectQuestLogEntry(idx)
-			_G.QuestLogPushQuest:Click()
+	shareBtn = elvButton(footer, 'Share', 70)
+	shareBtn:SetPoint('LEFT', abandon, 'RIGHT', 4, 0)
+	shareBtn:Disable()
+	shareBtn:SetScript('OnClick', function()
+		local idx = selectedIndex or GetQuestLogSelection()
+		if not (idx and idx > 0) then return end
+		SelectQuestLogEntry(idx)
+		local ok, can = pcall(GetQuestLogPushable)
+		if not (ok and can) then return end
+		-- Stock QuestFramePushQuestButton is often disabled while the frame is hidden.
+		-- XML OnClick is QuestLogPushQuest() with no args after SelectQuestLogEntry.
+		if type(QuestLogPushQuest) == 'function' then
+			pcall(QuestLogPushQuest)
+		elseif _G.QuestFramePushQuestButton then
+			_G.QuestFramePushQuestButton:Enable()
+			_G.QuestFramePushQuestButton:Click()
 		end
 	end)
 
@@ -1233,16 +1914,63 @@ function QL:Toggle()
 	end
 end
 
+function QL:SyncDebug()
+	local names = {}
+	for sender, set in pairs(peerQuests) do
+		local n = 0
+		for _ in pairs(set) do n = n + 1 end
+		names[#names + 1] = sender .. '(' .. n .. ')'
+	end
+	E:Print('QL sync: group=' .. tostring(IsInGroup()) .. ' peers=' .. #names .. ' recv=' .. tostring(commCount) .. ' [' .. table.concat(names, ', ') .. ']')
+end
+
 function QL:Initialize()
+	if _G.C_ChatInfo and _G.C_ChatInfo.RegisterAddonMessagePrefix then
+		pcall(_G.C_ChatInfo.RegisterAddonMessagePrefix, 'RQL1')
+	end
 	local ev = CreateFrame('Frame')
-	for _, name in ipairs({ 'QUEST_LOG_UPDATE', 'QUEST_ACCEPTED', 'QUEST_REMOVED', 'QUEST_WATCH_UPDATE' }) do
+	for _, name in ipairs({
+		'QUEST_LOG_UPDATE', 'QUEST_ACCEPTED', 'QUEST_REMOVED', 'QUEST_WATCH_UPDATE',
+		'CHAT_MSG_ADDON', 'GROUP_ROSTER_UPDATE', 'PLAYER_ENTERING_WORLD', 'UNIT_QUEST_LOG_CHANGED',
+	}) do
 		ev:RegisterEvent(name)
 	end
-	ev:SetScript('OnEvent', function(_, event)
+	ev:SetScript('OnEvent', function(_, event, a1, a2, a3, a4)
+		if suppressQuestLogRefresh then return end
+		if event == 'CHAT_MSG_ADDON' then
+			onQuestComm(a1, a2, a4)
+			if frame and frame:IsShown() then QL:Refresh() end
+			return
+		end
+		if event == 'GROUP_ROSTER_UPDATE' then
+			if not (IsInGroup and IsInGroup()) then peerQuests = {} end
+		end
+		-- Party member quest log changes (pfUI-style refresh trigger).
+		if event == 'UNIT_QUEST_LOG_CHANGED' then
+			if frame and frame:IsShown() then QL:Refresh() end
+			return
+		end
+		if event == 'QUEST_REMOVED' or event == 'QUEST_ACCEPTED' then
+			-- Stale zone totals after accept/abandon.
+			wipe(headerCounts)
+		end
 		if event == 'QUEST_REMOVED' or event == 'QUEST_LOG_UPDATE' then
 			pcall(tryOfferAbandonDelete)
 		end
-		if frame and frame:IsShown() then QL:Refresh() end
+		if frame and frame:IsShown() then
+			QL:Refresh()
+		else
+			-- Keep RQL1 peers warm even if the window is closed.
+			pcall(function()
+				if not entries or #entries == 0 then
+					-- entries empty until first refreshList; force a quiet rebuild
+					QL:Create()
+					if refreshList then refreshList() end
+				else
+					broadcastQuests()
+				end
+			end)
+		end
 	end)
 
 	-- Prefill dialog so E:StaticPopup_Show finds the key (предметы после отмены).
@@ -1281,12 +2009,36 @@ function QL:Initialize()
 	end
 
 	self:Create()
+	-- ESC: map first while quest log is open (hooks WorldMap OnShow/OnHide).
+	hookCloseSpecialWindows()
+	hookQuestLogReturnOnMapHide()
 end
 
 E:RegisterModule('ElvUI_QuestLog')
 
+SLASH_QLSYNC1 = '/qlsync'
+SlashCmdList['QLSYNC'] = function() QL:SyncDebug() end
+
 SLASH_QUESTLOG1 = '/ql'
 SlashCmdList['QUESTLOG'] = function() QL:Toggle() end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

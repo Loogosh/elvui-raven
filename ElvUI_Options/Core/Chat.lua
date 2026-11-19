@@ -41,6 +41,7 @@ General.args.numScrollMessages = ACH:Range(L["Scroll Messages"], L["Number of me
 General.args.maxLines = ACH:Range(L["Max Lines"], nil, 23, { min = 10, max = 5000, step = 1 }, nil, nil, function(info, value) E.db.chat[info[#info]] = value CH:SetupChat() end)
 General.args.editboxHistorySize = ACH:Range(L["Editbox History"], nil, 24, { min = 5, max = 50, step = 1 })
 General.args.resetHistory = ACH:Execute(L["Reset Editbox History"], nil, 25, function() CH:ResetEditboxHistory() end)
+General.args.joinChannels = ACH:Execute('Join Channels', 'Open the Available Channels window (world, WorldDefense, ...) and join one.', 26, function() CH:ShowAvailableChannels() end)
 General.args.editBoxPosition = ACH:Select(L["Chat EditBox Position"], L["Position of the Chat EditBox, if datatexts are disabled this will be forced to be above chat."], 26, { BELOW_CHAT = L["Below Chat"], ABOVE_CHAT = L["Above Chat"], BELOW_CHAT_INSIDE = L["Below Chat (Inside)"], ABOVE_CHAT_INSIDE = L["Above Chat (Inside)"] }, nil, nil, nil, function(info, value) E.db.chat[info[#info]] = value CH:UpdateEditboxAnchors() end)
 
 General.args.tabSelection = ACH:Group(L["Tab Selector"], nil, 30, nil, nil, function(info, value) E.db.chat[info[#info]] = value CH:UpdateChatTabColors() end)

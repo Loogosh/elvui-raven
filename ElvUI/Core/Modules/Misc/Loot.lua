@@ -219,10 +219,13 @@ function M:LOOT_CLOSED()
 end
 
 function M:LOOT_OPENED(_, autoloot)
-	-- Raven: no ElvLootFrame while auto-looting. Deferred re-Show removed — it raced
-	-- LootSlot settle and looked like the window opening twice.
+	-- Raven: hide ElvLootFrame ONLY while AutoLootedRaven is mid-corpse
+	-- (ALR.current). Do NOT use LOOT_OPENED's `autoloot` flag — on Classic it
+	-- is also true for mining / chests / Shift-auto-loot, and would swallow
+	-- those windows. Manual RMB on a corpse has no ALR.current → Show as usual.
+	-- Deferred re-Show removed earlier: it raced LootSlot settle (double flash).
 	local alr = _G.ALR
-	if autoloot or (alr and alr.enabled and (alr.current or alr.queue)) then
+	if alr and alr.current then
 		return
 	end
 

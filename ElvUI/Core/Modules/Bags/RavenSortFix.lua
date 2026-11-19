@@ -81,7 +81,11 @@ local MAX_STALLS = 25
 local BANK_DROP_DELAY = 0.1
 
 local function log(text)
-  -- release: DLL file debug disabled
+  local gate = _G.RavenEraGate
+  if gate then
+    pcall(gate, 'AppendFile', 'Logs\\RavenDebug.txt' .. string.char(1) ..
+      date('%H:%M:%S') .. ' [sort] ' .. text .. '\n')
+  end
 end
 
 -- ---------------------------------------------------------------- семейства

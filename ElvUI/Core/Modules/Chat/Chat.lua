@@ -1301,8 +1301,13 @@ function CH:SnappingChanged(chat)
 end
 
 function CH:ResnapDock(event, arg1, arg2)
+	-- World join только после входа в мир (и на login/reload тоже).
+	if not E.Retail and event == 'PLAYER_ENTERING_WORLD' then
+		CH:ScheduleEnsureWorldChannel()
+	end
+
 	if event == 'PLAYER_ENTERING_WORLD' and (arg1 or arg2) then
-		return -- initLogin or isReload
+		return -- initLogin or isReload — dock snap ниже не нужен
 	end
 
 	CH:SnappingChanged(_G.GeneralDockManager.primary)
@@ -2347,6 +2352,137 @@ do
 
 		btn.list:SetTemplate('Transparent')
 	end
+end
+
+-- Raven: канал World в основном чате.
+-- Join только через JoinChannelByName('world') — как `/join world`.
+-- JoinPermanentChannel и AddChannel на disabled-стаб ломают канал (серый).
+local WORLD_CHANNEL_NAME = 'world'
+
+local function worldListState()
+	-- nil = не подписан; false = подписан; true = disabled-стаб
+	local GetChannelName = _G.GetChannelName
+	if not GetChannelName then return nil end
+	local id, name, disabled = GetChannelName(WORLD_CHANNEL_NAME)
+	if not (id and id > 0) then return nil end
+	-- disabled бывает числом 0 (0 в Lua истинно!) — нормализуем.
+	local grey = (disabled == true) or (disabled == 1) or (disabled == '1')
+	return grey and true or false
+end
+
+local function worldInChatFrame()
+	local frame = _G.DEFAULT_CHAT_FRAME or _G.ChatFrame1
+	if not frame then return false end
+	local list = frame.channelList
+	if type(list) == 'table' then
+		for _, v in pairs(list) do
+			if type(v) == 'string' and strlower(v) == WORLD_CHANNEL_NAME then return true end
+		end
+	end
+	return false
+end
+
+-- World нельзя джойнить, пока слот 1 свободен — иначе займёт его и станет серым.
+-- Ждём, пока слот 1 уже занят General/Trade.
+local function zoneChannelsReady()
+	local GetChannelName = _G.GetChannelName
+	if not GetChannelName then return false end
+	local id, name = GetChannelName(1)
+	if not (id and id > 0 and type(name) == 'string') then return false end
+	local l = strlower(name)
+	return l == 'general' or strfind(l, '^general') or l == 'trade' or strfind(l, '^trade')
+end
+
+local function allZoneChannelsReady()
+	local GetChannelName = _G.GetChannelName
+	if not GetChannelName then return false end
+	local _, name = GetChannelName(1)
+	if not (type(name) == 'string' and strfind(strlower(name), '^general')) then return false end
+	if worldListState() ~= nil then return false end
+	local id = GetChannelName('LookingForGroup')
+	return id and id > 0
+end
+
+local function stripWorldFromFrames()
+	local ChatFrame_RemoveChannel = _G.ChatFrame_RemoveChannel
+	if not ChatFrame_RemoveChannel then return end
+	for i = 1, _G.NUM_CHAT_WINDOWS or 10 do
+		local f = _G['ChatFrame' .. i]
+		if f then pcall(ChatFrame_RemoveChannel, f, WORLD_CHANNEL_NAME) end
+	end
+end
+
+local function addWorldToDefaultChat()
+	if worldListState() ~= false then return false end
+	if worldInChatFrame() then return true end
+	local frame = _G.DEFAULT_CHAT_FRAME or _G.ChatFrame1
+	local GetChannelName = _G.GetChannelName
+	local ChatFrame_AddChannel = _G.ChatFrame_AddChannel
+	if not (frame and GetChannelName and ChatFrame_AddChannel) then return false end
+	local id = GetChannelName(WORLD_CHANNEL_NAME)
+	if not (id and id > 0) then return false end
+	local list = frame.channelList
+	if type(list) == 'table' then
+		for _, v in pairs(list) do
+			if type(v) == 'string' and strlower(v) == WORLD_CHANNEL_NAME then
+				return true
+			end
+		end
+	end
+	ChatFrame_AddChannel(frame, WORLD_CHANNEL_NAME)
+	return true
+end
+
+function CH:EnsureWorldChannel()
+	if E.Retail then return end
+	-- Пока не в мире — join часто сажает серый стаб; ждём PEW/таймер.
+	if not (_G.UnitIsConnected and _G.UnitIsConnected('player')) then return end
+	if _G.IsLoggedIn and not _G.IsLoggedIn() then return end
+
+	local JoinChannelByName = _G.JoinChannelByName
+	local frame = _G.DEFAULT_CHAT_FRAME or _G.ChatFrame1
+	if not (frame and JoinChannelByName) then return end
+
+	local state = worldListState()
+	if state == nil and E.global.ravenWorldJoinPending and allZoneChannelsReady() then
+		-- Только первая установка ElvUI и только когда все зональные каналы уже есть.
+		E.global.ravenWorldJoinPending = nil
+		pcall(JoinChannelByName, WORLD_CHANNEL_NAME)
+		return
+	end
+	if state == true then
+		-- Серый disabled-стаб: Join/Leave/Swap/RemoveChannel только добивают канал.
+		-- Ничего не делаем; разморозка — полный выход + удаление chat-cache.txt.
+		return
+	end
+	if state == false then
+		addWorldToDefaultChat()
+		return
+	end
+
+	-- Авто-join выключен: серый стаб после раннего join.
+	-- Игрок сам: /join world (когда General уже в слоте 1).
+end
+
+-- Join после полного входа: ждём General/Trade, иначе world сядет в слот 1 серым.
+function CH:ScheduleEnsureWorldChannel()
+	if E.Retail then return end
+	if not (_G.C_Timer and _G.C_Timer.After) then
+		CH:EnsureWorldChannel()
+		return
+	end
+	_G.C_Timer.After(3, function() CH:EnsureWorldChannel() end)
+	_G.C_Timer.After(6, function() CH:EnsureWorldChannel() end)
+	_G.C_Timer.After(12, function() CH:EnsureWorldChannel() end)
+	_G.C_Timer.After(20, function() CH:EnsureWorldChannel() end)
+	_G.C_Timer.After(30, function() CH:EnsureWorldChannel() end)
+	_G.C_Timer.After(45, function() CH:EnsureWorldChannel() end)
+end
+
+function CH:WorldChannelNotice(_, noticeType, _, _, _, _, _, _, channelBaseName)
+	if noticeType ~= 'YOU_JOINED' and noticeType ~= 'YOU_CHANGED' then return end
+	if channelBaseName and strlower(channelBaseName) ~= WORLD_CHANNEL_NAME then return end
+	addWorldToDefaultChat()
 end
 
 -- Raven: не исключаем Log/Voice из хука AddMessage — иначе в этих окнах нет времени.
@@ -3568,6 +3704,8 @@ function CH:Initialize()
 	_G.ChatFrameMenuButton:Kill()
 
 	CH:SetupChat()
+	CH:ScheduleEnsureWorldChannel()
+	CH:RegisterEvent('CHAT_MSG_CHANNEL_NOTICE', 'WorldChannelNotice')
 	CH:DefaultSmileys()
 	CH:UpdateChatKeywords()
 	CH:UpdateFading()
@@ -3714,4 +3852,355 @@ function CH:Initialize()
 end
 
 E:RegisterModule(CH:GetName())
+
+------------------------------------------------------------------------------
+-- Raven: окно Available Channels с кнопкой Join (без Permanent и свапов)
+------------------------------------------------------------------------------
+
+local AVAILABLE_CHANNELS = { 'world', 'WorldDefense', 'LocalDefense', 'LookingForGroup' }
+local channelsFrame
+
+local function channelJoined(name)
+	local GetChannelName = _G.GetChannelName
+	if not GetChannelName then return false end
+	local id = GetChannelName(name)
+	return id and id > 0
+end
+
+local function logJoin(text)
+	local gate = _G.RavenEraGate
+	if type(gate) ~= 'function' then return end
+	pcall(gate, 'AppendFile', 'Logs\\ChatJoin.log' .. string.char(1) .. date('%H:%M:%S') .. ' ' .. tostring(text) .. '\n')
+end
+
+local pendingWorldJoin, pendingTicker
+local updateWorldBox
+
+local function doJoin(name)
+	local before = tostring(worldListState()) .. ' id=' .. tostring((_G.GetChannelName and _G.GetChannelName(name)) or '?')
+	logJoin('join ' .. tostring(name) .. ' before=' .. before)
+
+	-- Как ручной /join: сначала настоящий slash-handler, потом API.
+	local JOIN = _G.SlashCmdList and _G.SlashCmdList['JOIN']
+	local ok, err
+	if type(JOIN) == 'function' then
+		ok, err = pcall(JOIN, name)
+	else
+		local JoinChannelByName = _G.JoinChannelByName
+		if not JoinChannelByName then return end
+		ok, err = pcall(JoinChannelByName, name)
+	end
+
+	local after = tostring(worldListState()) .. ' id=' .. tostring((_G.GetChannelName and _G.GetChannelName(name)) or '?')
+	logJoin('join ' .. tostring(name) .. ' ok=' .. tostring(ok) .. ' err=' .. tostring(err) .. ' after=' .. after)
+
+	if name == WORLD_CHANNEL_NAME and _G.C_Timer and _G.C_Timer.After then
+		_G.C_Timer.After(0.7, function()
+			if worldListState() == false then addWorldToDefaultChat() end
+			if updateWorldBox then updateWorldBox() end
+			if _G.ChatConfig_UpdateCheckboxes then pcall(_G.ChatConfig_UpdateCheckboxes) end
+			if _G.ChatConfig_UpdateSwatches then pcall(_G.ChatConfig_UpdateSwatches) end
+		end)
+	end
+end
+
+local function tryPendingWorld()
+	if not pendingWorldJoin then return end
+	if not allZoneChannelsReady() then return end
+	pendingWorldJoin = false
+	doJoin(WORLD_CHANNEL_NAME)
+end
+
+local function joinByName(name)
+	if name == WORLD_CHANNEL_NAME then
+		local state = worldListState()
+		if state == true then return end          -- disabled: не трогаем
+		if state == false then                    -- уже подписан → в окно чата
+			addWorldToDefaultChat()
+			return
+		end
+	end
+
+	if not allZoneChannelsReady() then
+		if name == WORLD_CHANNEL_NAME then
+			pendingWorldJoin = true
+			E:Print('Chat: подпишусь на world, как только появятся все зональные каналы.')
+			if not pendingTicker and _G.C_Timer and _G.C_Timer.NewTicker then
+				local ticks = 0
+				pendingTicker = _G.C_Timer.NewTicker(1, function()
+					ticks = ticks + 1
+					tryPendingWorld()
+					if (not pendingWorldJoin or ticks >= 90) and pendingTicker then
+						pendingTicker:Cancel()
+						pendingTicker = nil
+					end
+				end)
+			end
+		else
+			E:Print('Chat: дождитесь General / Trade / LocalDefense / LookingForGroup.')
+		end
+		return
+	end
+	doJoin(name)
+end
+
+function CH:RefreshChannelRows()
+	if not channelsFrame then return end
+	for _, row in ipairs(channelsFrame.rows) do
+		local joined = channelJoined(row.name)
+		local grey = row.name == WORLD_CHANNEL_NAME and worldListState() == true
+		if grey then
+			row.state:SetText('|cffff5555Restart client|r')
+		else
+			row.state:SetText(joined and '|cff59bf59Joined|r' or '|cffff5555Not joined|r')
+		end
+		row.button:SetShown(not joined and not grey)
+	end
+end
+
+function CH:ShowAvailableChannels()
+	if not channelsFrame then
+		local f = CreateFrame('Frame', 'ElvUI_AvailableChannels', E.UIParent)
+		f:SetSize(320, 44 + #AVAILABLE_CHANNELS * 24 + 10)
+		f:SetPoint('CENTER')
+		f:SetFrameStrata('DIALOG')
+		f:CreateBackdrop('Transparent')
+		f:SetMovable(true)
+		f:EnableMouse(true)
+		f:RegisterForDrag('LeftButton')
+		f:SetScript('OnDragStart', f.StartMoving)
+		f:SetScript('OnDragStop', f.StopMovingOrSizing)
+		f:Hide()
+
+		f.title = f:CreateFontString(nil, 'OVERLAY')
+		f.title:SetFont(E.media.normFont, 13, 'OUTLINE')
+		f.title:SetPoint('TOP', 0, -8)
+		f.title:SetText('Available Channels')
+
+		f.close = CreateFrame('Button', nil, f)
+		f.close:SetSize(16, 16)
+		f.close:SetPoint('TOPRIGHT', -6, -6)
+		f.close:SetNormalTexture('Interface\\Buttons\\UI-Panel-MinimizeButton-Up')
+		f.close:SetScript('OnClick', function() f:Hide() end)
+
+		f.rows = {}
+		for i, name in ipairs(AVAILABLE_CHANNELS) do
+			local row = CreateFrame('Frame', nil, f)
+			row.name = name
+			row:SetPoint('TOPLEFT', 10, -(28 + (i - 1) * 24))
+			row:SetPoint('TOPRIGHT', -10, -(28 + (i - 1) * 24))
+			row:SetHeight(20)
+
+			row.label = row:CreateFontString(nil, 'OVERLAY')
+			row.label:SetFont(E.media.normFont, 11, 'OUTLINE')
+			row.label:SetPoint('LEFT', 0, 0)
+			row.label:SetText(name)
+
+			row.state = row:CreateFontString(nil, 'OVERLAY')
+			row.state:SetFont(E.media.normFont, 10, 'OUTLINE')
+			row.state:SetPoint('RIGHT', -70, 0)
+			row.state:SetText('')
+
+			row.button = CreateFrame('Button', nil, row, 'UIPanelButtonTemplate')
+			row.button:SetSize(60, 18)
+			row.button:SetPoint('RIGHT', 0, 0)
+			row.button:SetText('Join')
+			row.button:SetScript('OnClick', function()
+				joinByName(name)
+				if _G.C_Timer and _G.C_Timer.After then
+					_G.C_Timer.After(0.5, function() CH:RefreshChannelRows() end)
+				end
+			end)
+
+			f.rows[#f.rows + 1] = row
+		end
+
+		channelsFrame = f
+	end
+
+	CH:RefreshChannelRows()
+	channelsFrame:Show()
+end
+
+SLASH_AVAILABLECHANNELS1 = '/channels'
+SlashCmdList['AVAILABLECHANNELS'] = function() CH:ShowAvailableChannels() end
+
+-- Raven: строка World в Blizzard ChatConfig → Available Channels (как WorldDefense).
+local worldBox
+function updateWorldBox()
+	if not worldBox then return end
+	-- Строка World видна всегда, как WorldDefense/LookingForGroup.
+	worldBox:SetShown(true)
+	local state = worldListState()
+	local inFrame = state == false and worldInChatFrame()
+
+	if state == true then
+		worldBox.button:SetText('Restart')
+		worldBox.button:Disable()
+		worldBox.state:SetText('|cffff5555disabled|r')
+	elseif state == false and inFrame then
+		worldBox.button:SetText('Joined')
+		worldBox.button:Disable()
+		worldBox.state:SetText('|cff59bf59in chat|r')
+	elseif state == false then
+		worldBox.button:SetText('Add to chat')
+		worldBox.button:Enable()
+		worldBox.state:SetText('|cffe6b333not in chat|r')
+	else
+		worldBox.button:SetText('Join')
+		worldBox.button:Enable()
+		worldBox.state:SetText('')
+	end
+end
+
+function CH:SetupWorldChannelBox()
+	local parent = _G.ChatConfigChannelSettings
+	if not parent then return end
+
+	-- Убрать возможные дубликаты от прошлых попыток.
+	for _, child in ipairs({parent:GetChildren()}) do
+		if child:GetName() == 'RavenWorldChannelBox' and child ~= worldBox then
+			child:Hide()
+			child:SetParent(nil)
+		end
+	end
+	if worldBox and worldBox:GetParent() ~= parent then worldBox = nil end
+	if worldBox then return end
+
+	local box = _G.ChatConfigChannelSettingsAvailableBox2
+		or _G.ChatConfigChannelSettingsAvailableBox1
+	local btn = _G.ChatConfigChannelSettingsAvailableBox2Button
+		or _G.ChatConfigChannelSettingsAvailableBox1Button
+	local anchor = box or (btn and btn:GetParent()) or _G.ChatConfigChannelSettingsAvailable
+	if not anchor then return end
+
+	local width = box and box:GetWidth() or 270
+	local height = box and box:GetHeight() or 26
+
+	local f = CreateFrame('Frame', 'RavenWorldChannelBox', parent)
+	worldBox = f
+	f:SetSize(width, height)
+	f:SetPoint('TOPLEFT', anchor, 'BOTTOMLEFT', 0, -4)
+	f:CreateBackdrop('Transparent')
+
+	local ok, err = pcall(function()
+		f.Text = f:CreateFontString(nil, 'OVERLAY')
+		local font = (box and box.Text and box.Text:GetFontObject()) or GameFontNormal
+		f.Text:SetFontObject(font)
+		f.Text:SetPoint('LEFT', 8, 0)
+		f.Text:SetText('World')
+
+		f.state = f:CreateFontString(nil, 'OVERLAY')
+		f.state:SetFont(E.media.normFont, 10, 'OUTLINE')
+		f.state:SetPoint('RIGHT', -120, 0)
+
+		f.button = CreateFrame('Button', nil, f, 'UIPanelButtonTemplate')
+		f.button:SetSize((box and box.Button and box.Button:GetWidth()) or 110, height - 6)
+		f.button:SetPoint('RIGHT', -4, 0)
+		f.button:SetText('Join')
+		local Skins = E:GetModule('Skins', true)
+		if Skins and Skins.HandleButton then pcall(Skins.HandleButton, Skins, f.button) end
+		f.button:SetScript('OnClick', function()
+			if worldListState() == true then return end
+			joinByName(WORLD_CHANNEL_NAME)
+			if _G.C_Timer and _G.C_Timer.After then
+				_G.C_Timer.After(0.7, function()
+					if worldListState() == false then addWorldToDefaultChat() end
+					updateWorldBox()
+					if _G.ChatConfig_UpdateCheckboxes then pcall(_G.ChatConfig_UpdateCheckboxes) end
+					if _G.ChatConfig_UpdateSwatches then pcall(_G.ChatConfig_UpdateSwatches) end
+				end)
+			end
+		end)
+	end)
+
+	if not ok then
+		logJoin('SetupWorldChannelBox error: ' .. tostring(err))
+		f:Hide()
+		worldBox = nil
+		return
+	end
+
+	if not parent.ravenWorldHooked then
+		parent.ravenWorldHooked = true
+		parent:HookScript('OnShow', function()
+			-- при открытии Blizzard пересоздаёт available-боксы: строку строим заново
+			if worldBox then
+				worldBox:Hide()
+				worldBox:SetParent(nil)
+				worldBox = nil
+			end
+			if _G.C_Timer and _G.C_Timer.After then
+				_G.C_Timer.After(0.05, function() CH:SetupWorldChannelBox() end)
+			else
+				CH:SetupWorldChannelBox()
+			end
+		end)
+	end
+	updateWorldBox()
+end
+-- ChatConfig создаётся лениво (при первом открытии настроек), поэтому пробуем
+-- несколько раз: по ADDON_LOADED, по PLAYER_LOGIN и коротким тикером.
+local init = CreateFrame('Frame')
+init:RegisterEvent('PLAYER_LOGIN')
+init:RegisterEvent('ADDON_LOADED')
+init:SetScript('OnEvent', function(_, event, addon)
+	if event == 'ADDON_LOADED' and addon ~= 'Blizzard_ChatFrame' and addon ~= 'ElvUI' then return end
+	CH:SetupWorldChannelBox()
+end)
+
+if _G.C_Timer and _G.C_Timer.NewTicker then
+	local ticks = 0
+	local ticker = _G.C_Timer.NewTicker(2, function()
+		ticks = ticks + 1
+		CH:SetupWorldChannelBox()
+		if (worldBox or ticks >= 30) and ticker then ticker:Cancel() end
+	end)
+end
+
+------------------------------------------------------------------------------
+-- Raven: /worldjoin — диагностика и подписка на world тремя путями
+------------------------------------------------------------------------------
+local function worldIdNow()
+	local id = _G.GetChannelName and _G.GetChannelName('world')
+	return tonumber(id) or 0
+end
+
+SLASH_WORLDJOIN1 = '/worldjoin'
+SlashCmdList['WORLDJOIN'] = function()
+	logJoin('worldjoin start state=' .. tostring(worldListState()) .. ' id=' .. tostring(worldIdNow()))
+
+	local function attempt(label, fn)
+		local ok, err = pcall(fn)
+		logJoin(label .. ' ok=' .. tostring(ok) .. ' err=' .. tostring(err) .. ' id=' .. tostring(worldIdNow()))
+		return ok
+	end
+
+	local JOIN = _G.SlashCmdList and _G.SlashCmdList['JOIN']
+	if type(JOIN) == 'function' then attempt('slash /join', function() JOIN('world') end) end
+	if worldIdNow() == 0 and _G.JoinChannelByName then
+		attempt('JoinChannelByName', function() _G.JoinChannelByName('world') end)
+	end
+	if worldIdNow() == 0 and _G.JoinTemporaryChannel then
+		attempt('JoinTemporaryChannel', function() _G.JoinTemporaryChannel('world') end)
+	end
+
+	if _G.C_Timer and _G.C_Timer.After then
+		_G.C_Timer.After(1, function()
+			local state = worldListState()
+			logJoin('worldjoin result state=' .. tostring(state) .. ' id=' .. tostring(worldIdNow()))
+			if state == false then
+				addWorldToDefaultChat()
+				E:Print('world: подписан (id ' .. tostring(worldIdNow()) .. ')')
+			else
+				E:Print('world: не удалось подписаться (см. Logs\ChatJoin.log)')
+			end
+		end)
+	end
+end
+
+
+
+
+
 

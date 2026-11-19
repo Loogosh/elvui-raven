@@ -194,9 +194,9 @@ function f:COMBAT_LOG_EVENT_UNFILTERED(event)
             local isCasting = classCasts[spellID]
             -- Raven 1.14.2: classCasts is a hardcoded vanilla spell list. Party/raid
             -- members casting a spell that is not in it (custom Turtle spells, server
-            -- added ranks) were never captured at all. For friendly players fall back
-            -- to the client cast time and cache it.
-            if not isCasting and isSrcFriendlyPlayer and spellID and spellID ~= 0 then
+            -- added ranks) were never captured at all. Fall back to GetSpellInfo for
+            -- any player (friendly or enemy) so target/nameplate bars get real DBC time.
+            if not isCasting and spellID and spellID ~= 0 then
                 local _, _, _, clientCastTime = GetSpellInfo(spellID)
                 if clientCastTime and clientCastTime > 0 then
                     isCasting = clientCastTime / 1000
@@ -207,17 +207,30 @@ function f:COMBAT_LOG_EVENT_UNFILTERED(event)
                 CastStart(srcGUID, "CAST", spellName, spellID, nil, not isSrcFriendlyPlayer)
             end
         else
+            -- NPC / creature: prefer CLEU spellID + GetSpellInfo (real cast time).
+            -- Stock LCC ignored CLEU id, used name→icon map, and defaulted to 1.5s
+            -- until SUCCESS taught castTimeCache — first cast on nameplates was wrong.
             local castUID = makeCastUID(srcGUID, spellName)
             local cachedTime = castTimeCache[castUID]
-            local spellID = NPCspellNameToID[spellName] -- just for the icon
-            if not spellID then
-                spellID = 4036 -- Engineering Icon
+            local cleuSpellID = spellID
+            local iconSpellID = (cleuSpellID and cleuSpellID ~= 0) and cleuSpellID or NPCspellNameToID[spellName]
+            if not iconSpellID or iconSpellID == 0 then
+                iconSpellID = 4036 -- Engineering Icon fallback
             end
+            local durationMS
             if cachedTime then
-                CastStart(srcGUID, "CAST", spellName, spellID, cachedTime*1000)
+                durationMS = cachedTime * 1000
+            elseif cleuSpellID and cleuSpellID ~= 0 then
+                local _, _, _, clientCastTime = GetSpellInfo(cleuSpellID)
+                if clientCastTime and clientCastTime > 0 then
+                    durationMS = clientCastTime
+                end
+            end
+            if durationMS then
+                CastStart(srcGUID, "CAST", spellName, iconSpellID, durationMS)
             else
                 castTimeCacheStartTimes[srcGUID..castUID] = GetTime()
-                CastStart(srcGUID, "CAST", spellName, spellID, 1500) -- using default 1.5s cast time for now
+                CastStart(srcGUID, "CAST", spellName, iconSpellID, 1500) -- last-resort default
             end
         end
     elseif eventType == "SPELL_CAST_FAILED" then
@@ -354,6 +367,20 @@ function lib:UnitCastingInfo(unit)
             return CastingInfo()
         end
     end
+
+    -- Raven 1.14.2 (and similar): native UnitCastingInfo works for target/nameplates
+    -- with real start/end ms — same idea as pfUI SPELL_START_OTHER castTime.
+    -- Prefer it over CLEU guesses (which used 1.5s for unknown NPC casts).
+    do
+        local native = _G.UnitCastingInfo
+        if type(native) == "function" then
+            local name, text, texture, startTimeMS, endTimeMS, isTradeSkill, castID, notInterruptible, spellID = native(unit)
+            if name then
+                return name, text, texture, startTimeMS, endTimeMS, isTradeSkill, castID, notInterruptible, spellID
+            end
+        end
+    end
+
     local guid = UnitGUID(unit)
     local cast = casters[guid]
     if cast then
@@ -379,6 +406,17 @@ end
 
 function lib:UnitChannelInfo(unit)
     if UnitIsUnit(unit, "player") then return ChannelInfo() end
+
+    do
+        local native = _G.UnitChannelInfo
+        if type(native) == "function" then
+            local name, text, texture, startTimeMS, endTimeMS, isTradeSkill, notInterruptible, spellID = native(unit)
+            if name then
+                return name, text, texture, startTimeMS, endTimeMS, isTradeSkill, notInterruptible, spellID
+            end
+        end
+    end
+
     local guid = UnitGUID(unit)
     local cast = casters[guid]
     if cast then
@@ -396,10 +434,14 @@ local Passthrough = function(self, event, unit, ...)
         callbacks:Fire(event, unit, ...)
     end
 end
-if isBC then
+-- Raven 1.14.2 / BC: UNIT_SPELLCAST_* also fires for target and nameplates.
+-- Vanilla Passthrough dropped those, so plates only got CLEU guesses.
+if isBC or (type(_G.UnitCastingInfo) == "function" and not isVanilla) or (isVanilla and select(4, GetBuildInfo()) >= 11400) then
     Passthrough = function(self, event, unit, ...)
         callbacks:Fire(event, unit, ...)
     end
+end
+if isBC then
     lib.UnitChannelInfo = function(self, ...)
         return _G.UnitChannelInfo(...)
     end
