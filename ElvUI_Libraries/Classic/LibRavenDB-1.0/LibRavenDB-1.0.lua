@@ -19,7 +19,7 @@
 -- Замерено: запрос по индексу 0.40 мс; выборка 20 000 строк с разбором 83.8 мс.
 -- Отсюда правило: спрашивать по id, а не «дай всё».
 
-local MAJOR, MINOR = 'LibRavenDB-1.0', 1
+local MAJOR, MINOR = 'LibRavenDB-1.0', 3
 local lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not lib then return end
 
@@ -67,8 +67,21 @@ function lib:Close(handle)
   pcall(GATE, 'Close', tostring(handle))
 end
 
+-- After many /reload the DLL may keep dead handles while Lua cache is empty →
+-- Open returns "too many open databases". Sweep numeric handles once, then retry.
+local function recoverTooMany(self)
+  if self._recoverTried then
+    return
+  end
+  self._recoverTried = true
+  self.cache = {}
+  for i = 1, 64 do
+    pcall(GATE, 'Close', tostring(i))
+  end
+end
+
 -- Открывает базу один раз и запоминает ручку: аддонам не нужно следить за этим самим.
--- Ключ — имя файла или 'Аддон:путь'. Переживает /reload: клиент закрывает ручки сам.
+-- Ключ — имя файла или 'Аддон:путь'.
 function lib:Handle(key, addon, path)
   self.cache = self.cache or {}
   if type(key) ~= 'string' then return nil, 'нужен строковый ключ' end
@@ -79,6 +92,15 @@ function lib:Handle(key, addon, path)
     handle, err = self:OpenAddon(addon, path)
   else
     handle, err = self:Open(path or key)
+  end
+
+  if (not handle) and type(err) == 'string' and err:find('too many open', 1, true) then
+    recoverTooMany(self)
+    if addon then
+      handle, err = self:OpenAddon(addon, path)
+    else
+      handle, err = self:Open(path or key)
+    end
   end
 
   if handle then self.cache[key] = handle end
@@ -98,7 +120,9 @@ function lib:Execute(handle, sql)
   if not self:Available() then return nil, 'HearthDB не загружен' end
   local ok, result, err = pcall(GATE, 'Execute', pack(handle, sql))
   if not ok then return nil, tostring(result) end
-  if result == nil then return nil, tostring(err or 'execute failed') end
+  -- HearthDB Execute returns no value on success (result == nil). Only false/string is failure.
+  if result == false then return nil, tostring(err or 'execute failed') end
+  if type(result) == 'string' and result ~= '' then return nil, result end
   return true
 end
 

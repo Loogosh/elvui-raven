@@ -723,15 +723,24 @@ function TT:GameTooltip_OnTooltipSetItem(data)
 		end
 
 		if TT.db.itemCount ~= 'NONE' and (not TT.db.modifierCount or modKey) then
-			local count = GetItemCount(link)
-			local total = GetItemCount(link, true)
-			if TT.db.itemCount == 'BAGS_ONLY' then
-				bagCount = format(IDLine, L["Bags"], count)
-			elseif TT.db.itemCount == 'BANK_ONLY' then
-				bankCount = format(IDLine, L["Bank"], total - count)
-			elseif TT.db.itemCount == 'BOTH' then
-				bagCount = format(IDLine, L["Bags"], count)
-				bankCount = format(IDLine, L["Bank"], total - count)
+			-- Raven: skip Bags/Bank totals when AltInventory shows per-char breakdown.
+			local skipCount
+			local okAI, AI = pcall(E.GetModule, E, 'AltInventory', true)
+			if okAI and AI and AI.HasDetailLines then
+				local id = (data and data.id) or tonumber(strmatch(link, 'item:(%d+)'))
+				skipCount = AI:HasDetailLines(id)
+			end
+			if not skipCount then
+				local count = GetItemCount(link)
+				local total = GetItemCount(link, true)
+				if TT.db.itemCount == 'BAGS_ONLY' then
+					bagCount = format(IDLine, L["Bags"], count)
+				elseif TT.db.itemCount == 'BANK_ONLY' then
+					bankCount = format(IDLine, L["Bank"], total - count)
+				elseif TT.db.itemCount == 'BOTH' then
+					bagCount = format(IDLine, L["Bags"], count)
+					bankCount = format(IDLine, L["Bank"], total - count)
+				end
 			end
 		end
 	elseif modKey then

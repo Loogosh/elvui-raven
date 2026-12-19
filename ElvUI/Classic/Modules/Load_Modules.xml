@@ -5,6 +5,7 @@
 	<Include file='Skins\Load_Skins.xml'/>
 	<Include file='RavenCore\Load_RavenCore.xml'/>
 	<Script file='TooltipItemPrice.lua'/>
+	<Script file='AltInventory.lua'/>
 	<Script file='SwingTimer.lua'/>
 	<Script file='ShotCast.lua'/>
 	<Script file='ChatTimestamps.lua'/>

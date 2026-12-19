@@ -99,6 +99,21 @@ function S:MailFrame()
 	_G.SendMailFrame:StripTextures()
 	_G.SendStationeryBackgroundLeft:Hide()
 	_G.SendStationeryBackgroundRight:Hide()
+
+	-- Classic/Raven: body is SendMailBodyEditBox + MailTextFontNormal (brown ink on parchment).
+	-- After hiding stationery the ink is unreadable on dark backdrop — force white like Subject.
+	_G.SendMailScrollFrame:StripTextures(true)
+	_G.SendMailScrollFrame:SetTemplate()
+	if _G.SendMailScrollFrameScrollBar then
+		S:HandleScrollBar(_G.SendMailScrollFrameScrollBar)
+	end
+	if _G.MailTextFontNormal then
+		_G.MailTextFontNormal:FontTemplate(nil, 13)
+		_G.MailTextFontNormal:SetTextColor(1, 1, 1)
+	end
+	if _G.SendMailBodyEditBox then
+		_G.SendMailBodyEditBox:SetTextColor(1, 1, 1)
+	end
 	if _G.MailEditBox and _G.MailEditBox.ScrollBox then
 		_G.MailEditBox.ScrollBox:StripTextures(true)
 		_G.MailEditBox.ScrollBox:SetTemplate()

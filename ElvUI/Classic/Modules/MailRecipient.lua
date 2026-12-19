@@ -35,12 +35,16 @@ local function normalize(text)
 	if linked then text = linked end
 	text = text:gsub('|c%x%x%x%x%x%x%x%x', ''):gsub('|r', '')
 	text = text:match('^%s*(.-)%s*$') or text
+	-- Name-Realm → Name. Also strip trailing "-" (Raven autocomplete / Ambiguate('mail')
+	-- can leave "Pochtoprim-" → chat: No player named 'Pochtoprim-').
+	text = text:gsub('%-+$', '')
 	local name = text:match('^([^%-%s]+)%-%S+$')
 	if name and name ~= '' then text = name end
 	if Ambiguate then
 		local ok, a = pcall(Ambiguate, text, 'none')
 		if ok and type(a) == 'string' and a ~= '' then text = a end
 	end
+	text = text:gsub('%-+$', '')
 	return text
 end
 
@@ -251,14 +255,40 @@ local function armMailConfirmWatch()
 end
 _G.RavenMailArmConfirmWatch = armMailConfirmWatch
 
+-- Перед отправкой убрать Name- / Name-Realm из поля «Кому».
+local function sanitizeToBox()
+	local eb = box()
+	if not eb then return end
+	local raw = eb:GetText() or ''
+	local clean = normalize(raw)
+	if clean ~= '' and clean ~= raw then
+		eb:SetText(clean)
+	end
+	if clean ~= '' then
+		E.db.mailRecipient = clean
+	end
+end
+
 -- После клика Send — ловим попап с задержкой Accept.
 local function hookSendButton()
 	local btn = _G.SendMailMailButton
 	if not btn or btn._ravenMailSendHook then return end
 	btn._ravenMailSendHook = true
+	btn:HookScript('PreClick', sanitizeToBox)
 	btn:HookScript('OnClick', function()
 		armMailConfirmWatch()
 	end)
+end
+
+-- Stock SendMail(target, ...) — на случай вызова без кнопки (очередь вложений).
+if type(_G.SendMail) == 'function' and not _G.RavenMailSendMailHooked then
+	_G.RavenMailSendMailHooked = true
+	local origSendMail = _G.SendMail
+	_G.SendMail = function(target, subject, body)
+		sanitizeToBox()
+		target = normalize(target)
+		return origSendMail(target, subject, body)
+	end
 end
 
 local function hookPopups()

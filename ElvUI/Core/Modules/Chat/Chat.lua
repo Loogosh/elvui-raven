@@ -2766,7 +2766,241 @@ function CH:UpdateFading()
 	end
 end
 
+-- Raven C+HDB chat history:
+--   SV (ElvCharacterDB.ChatHistoryLog) is always the working ring (stock ElvUI).
+--   HearthDB CustomData\RavenHistory.db table elvui_chat is a crash-safe mirror.
+--   No HDB → stock SV only. Never wipe SV because a mirror write succeeded.
+local RAVEN_CHAT_FS = string.char(31)
+local RAVEN_CHAT_DB = 'RavenHistory.db'
+local RAVEN_CHAT_FILE_CHAR -- set lazily
+local RAVEN_CHAT_FILE_LEGACY = 'Logs\\ElvUI_ChatHistory.log'
+local ravenChatDB, ravenChatHandle, ravenChatReady, ravenChatHydrated
+
+local function RavenChatSqlQuote(v)
+	if v == nil then return 'NULL' end
+	return "'" .. tostring(v):gsub("'", "''") .. "'"
+end
+
+local function RavenChatEsc(v)
+	if v == nil or v == false then return '' end
+	local s = tostring(v)
+	s = gsub(s, '\\', '\\\\')
+	s = gsub(s, '\n', '\\n')
+	s = gsub(s, '\r', '\\r')
+	s = gsub(s, RAVEN_CHAT_FS, ' ')
+	return s
+end
+
+local function RavenChatUnesc(s)
+	if type(s) ~= 'string' then return false end
+	if s == '' then return '' end -- keep ""; false breaks strlen(arg4) on replay
+	s = gsub(s, '\\n', '\n')
+	s = gsub(s, '\\r', '\r')
+	s = gsub(s, '\\\\', '\\')
+	return s
+end
+
+local function RavenChatCoerceArg(i, v)
+	if v == nil or v == false then return false end
+	if i == 7 or i == 8 or i == 10 or i == 11 or i == 13 or i == 14 or i == 15 or i == 16 or i == 17 then
+		local n = tonumber(v)
+		if n ~= nil then return n end
+	end
+	return v
+end
+
+local function RavenChatSerialize(tempHistory)
+	local parts = {
+		'E1',
+		RavenChatEsc(tempHistory[50]),
+		RavenChatEsc(tempHistory[51]),
+		RavenChatEsc(tempHistory[52]),
+		RavenChatEsc(tempHistory[53]),
+	}
+	for i = 1, 17 do
+		parts[#parts + 1] = RavenChatEsc(tempHistory[i])
+	end
+	return tconcat(parts, RAVEN_CHAT_FS)
+end
+
+local function RavenChatDeserialize(line)
+	if type(line) ~= 'string' or strsub(line, 1, 2) ~= 'E1' then return nil end
+	local fields = { strsplit(RAVEN_CHAT_FS, line) }
+	if fields[1] ~= 'E1' or not fields[2] then return nil end
+	local d = {}
+	d[50] = RavenChatUnesc(fields[2])
+	d[51] = tonumber(RavenChatUnesc(fields[3]) or nil) or RavenChatUnesc(fields[3]) or false
+	d[52] = RavenChatUnesc(fields[4]) or false
+	d[53] = RavenChatUnesc(fields[5]) or false
+	for i = 1, 17 do
+		d[i] = RavenChatCoerceArg(i, RavenChatUnesc(fields[5 + i]))
+	end
+	if type(d[50]) ~= 'string' or d[50] == '' then return nil end
+	return d
+end
+
+local function RavenChatResolveDB()
+	if ravenChatDB then return ravenChatDB end
+	if not LibStub then return nil end
+	local ok, lib = pcall(LibStub, 'LibRavenDB-1.0')
+	if ok and lib then ravenChatDB = lib end
+	return ravenChatDB
+end
+
+local function RavenChatHDBReady()
+	if ravenChatReady and ravenChatHandle then return true end
+	local db = RavenChatResolveDB()
+	if not (db and db:Available()) then return false end
+	local h = db:Handle(RAVEN_CHAT_DB)
+	if not h then return false end
+	-- Split statements: some HearthDB builds reject multi-SQL in one Execute.
+	db:Execute(h, [[CREATE TABLE IF NOT EXISTS elvui_chat (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  realm TEXT NOT NULL,
+  player TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);]])
+	db:Execute(h, 'CREATE INDEX IF NOT EXISTS elvui_chat_char_ts ON elvui_chat(realm, player, id);')
+	ravenChatHandle, ravenChatReady = h, true
+	return true
+end
+
+local function RavenChatCharKeys()
+	return tostring(E.myrealm or GetRealmName() or '?'), tostring(E.myname or UnitName('player') or '?')
+end
+
+local function RavenChatFilePaths()
+	if RAVEN_CHAT_FILE_CHAR then return RAVEN_CHAT_FILE_CHAR, RAVEN_CHAT_FILE_LEGACY end
+	local realm = gsub(tostring(E.myrealm or 'realm'), '[^%w%-]', '_')
+	local name = gsub(tostring(E.myname or 'player'), '[^%w%-]', '_')
+	RAVEN_CHAT_FILE_CHAR = format('Logs\\ElvUI_ChatHistory_%s_%s.log', realm, name)
+	return RAVEN_CHAT_FILE_CHAR, RAVEN_CHAT_FILE_LEGACY
+end
+
+local function RavenChatImportFile(path)
+	local gate = _G.RavenEraGate
+	if type(gate) ~= 'function' or not path then return nil end
+	local ok, content = pcall(gate, 'ImportFile', path)
+	if ok and type(content) == 'string' and content ~= '' then return content end
+	return nil
+end
+
+local function RavenChatParseFileBody(content, maxN)
+	if type(content) ~= 'string' or content == '' then return {} end
+	local lines, n = {}, 0
+	for line in gmatch(content, '([^\n]+)') do
+		n = n + 1
+		lines[n] = line
+	end
+	maxN = maxN or 100
+	local start = (n > maxN) and (n - maxN + 1) or 1
+	local data, di = {}, 0
+	for i = start, n do
+		local d = RavenChatDeserialize(lines[i])
+		if d then
+			di = di + 1
+			data[di] = d
+		end
+	end
+	return data
+end
+
+local function RavenChatTrimHDB(maxN)
+	if not RavenChatHDBReady() then return end
+	local realm, player = RavenChatCharKeys()
+	maxN = tonumber(maxN) or 100
+	local sql = format(
+		'DELETE FROM elvui_chat WHERE realm=%s AND player=%s AND id NOT IN (SELECT id FROM elvui_chat WHERE realm=%s AND player=%s ORDER BY id DESC LIMIT %d);',
+		RavenChatSqlQuote(realm), RavenChatSqlQuote(player),
+		RavenChatSqlQuote(realm), RavenChatSqlQuote(player), maxN
+	)
+	ravenChatDB:Execute(ravenChatHandle, sql)
+end
+
+local function RavenChatMirrorInsert(tempHistory)
+	if not RavenChatHDBReady() or type(tempHistory) ~= 'table' then return false end
+	local realm, player = RavenChatCharKeys()
+	local payload = RavenChatSerialize(tempHistory)
+	local ts = tonumber(tempHistory[51]) or time()
+	local sql = format(
+		'INSERT INTO elvui_chat (realm, player, ts, payload) VALUES (%s, %s, %d, %s);',
+		RavenChatSqlQuote(realm), RavenChatSqlQuote(player), ts, RavenChatSqlQuote(payload)
+	)
+	if not ravenChatDB:Execute(ravenChatHandle, sql) then return false end
+	RavenChatTrimHDB(CH.db and CH.db.historySize or 100)
+	return true
+end
+
+local function RavenChatLoadHDB(maxN)
+	if not RavenChatHDBReady() then return {} end
+	local realm, player = RavenChatCharKeys()
+	maxN = tonumber(maxN) or 100
+	-- oldest→newest among the last maxN rows
+	local sql = format(
+		'SELECT payload FROM (SELECT id, payload FROM elvui_chat WHERE realm=%s AND player=%s ORDER BY id DESC LIMIT %d) AS t ORDER BY id ASC;',
+		RavenChatSqlQuote(realm), RavenChatSqlQuote(player), maxN
+	)
+	local rows = ravenChatDB:Query(ravenChatHandle, sql)
+	local data, di = {}, 0
+	if type(rows) ~= 'table' then return data end
+	for i = 1, #rows do
+		local payload = rows[i].payload or rows[i][1]
+		local d = RavenChatDeserialize(payload)
+		if d then
+			di = di + 1
+			data[di] = d
+		end
+	end
+	return data
+end
+
+-- Fill empty SV from HDB (preferred) or leftover Logs\ElvUI_ChatHistory*.log (one-shot).
+-- Never clears SV. Optionally mirrors hydrated rows into HDB.
+local function RavenChatHydrateSV()
+	if ravenChatHydrated then return end
+	ravenChatHydrated = true
+	local sv = ElvCharacterDB and ElvCharacterDB.ChatHistoryLog
+	if type(sv) ~= 'table' then return end
+	if next(sv) then
+		-- SV already has data: mirror to HDB once if mirror empty
+		if RavenChatHDBReady() then
+			local realm, player = RavenChatCharKeys()
+			local n = tonumber(ravenChatDB:Value(ravenChatHandle,
+				format('SELECT COUNT(*) FROM elvui_chat WHERE realm=%s AND player=%s;',
+					RavenChatSqlQuote(realm), RavenChatSqlQuote(player)))) or 0
+			if n == 0 then
+				for _, d in ipairs(sv) do
+					if type(d) == 'table' and d[50] then RavenChatMirrorInsert(d) end
+				end
+			end
+		end
+		return
+	end
+
+	local maxN = (CH.db and CH.db.historySize) or 100
+	local data = RavenChatLoadHDB(maxN)
+	if not (data and next(data)) then
+		local charPath, legacyPath = RavenChatFilePaths()
+		data = RavenChatParseFileBody(RavenChatImportFile(charPath), maxN)
+		if not next(data) then
+			data = RavenChatParseFileBody(RavenChatImportFile(legacyPath), maxN)
+		end
+		-- leftover file → also seed HDB
+		if next(data) and RavenChatHDBReady() then
+			for _, d in ipairs(data) do
+				RavenChatMirrorInsert(d)
+			end
+		end
+	end
+	if not (data and next(data)) then return end
+	for i = 1, #data do
+		sv[i] = data[i]
+	end
+end
+
 function CH:DisplayChatHistory()
+	RavenChatHydrateSV() -- SV empty → HDB/file into SV; SV non-empty stays
 	local data = ElvCharacterDB.ChatHistoryLog
 	if not (data and next(data)) then return end
 
@@ -2776,6 +3010,8 @@ function CH:DisplayChatHistory()
 	end
 
 	CH.SoundTimer = true -- ignore sounds during pass through ChatFrame_GetMessageEventFilters
+	-- Raven: global flag so ChatTranslator (and others) can silence without racing PLAYER_LOGIN hooks.
+	_G.ElvUI_ChatHistoryReplay = true
 
 	for _, chat in ipairs(_G.CHAT_FRAMES) do
 		for _, d in ipairs(data) do
@@ -2795,6 +3031,7 @@ function CH:DisplayChatHistory()
 		end
 	end
 
+	_G.ElvUI_ChatHistoryReplay = nil
 	CH.SoundTimer = nil
 end
 
@@ -2842,8 +3079,6 @@ function CH:SaveChatHistory(event, ...)
 	end
 
 	if not CH.db.chatHistory then return end
-	local data = ElvCharacterDB.ChatHistoryLog
-	if not data then return end
 
 	local tempHistory = {}
 	for i = 1, select('#', ...) do
@@ -2859,10 +3094,14 @@ function CH:SaveChatHistory(event, ...)
 		if battleTag then tempHistory[53] = battleTag end -- store the battletag, only when the person is known by battletag, so we can replace arg2 later in the function
 		tempHistory[52] = coloredName or CH:GetColoredName(event, ...)
 
+		-- Stock SV ring always. HDB mirror is optional and never replaces SV.
+		local data = ElvCharacterDB.ChatHistoryLog
+		if not data then return end
 		tinsert(data, tempHistory)
 		while #data >= CH.db.historySize do
 			tremove(data, 1)
 		end
+		RavenChatMirrorInsert(tempHistory)
 	end
 end
 
@@ -3613,6 +3852,19 @@ end
 
 function CH:ResetHistory()
 	ElvCharacterDB.ChatHistoryLog = {}
+	if RavenChatHDBReady() then
+		local realm, player = RavenChatCharKeys()
+		ravenChatDB:Execute(ravenChatHandle, format(
+			'DELETE FROM elvui_chat WHERE realm=%s AND player=%s;',
+			RavenChatSqlQuote(realm), RavenChatSqlQuote(player)
+		))
+	end
+	local gate = _G.RavenEraGate
+	if type(gate) == 'function' then
+		local charPath, legacyPath = RavenChatFilePaths()
+		pcall(gate, 'ExportFile', charPath .. string.char(1) .. '')
+		pcall(gate, 'ExportFile', legacyPath .. string.char(1) .. '')
+	end
 end
 
 --Copied from FrameXML FloatingChatFrame.lua and modified to fix

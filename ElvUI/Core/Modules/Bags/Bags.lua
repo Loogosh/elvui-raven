@@ -1330,6 +1330,8 @@ B.ExcludeGrays = E.Retail and {
 } or { -- TBC and Classic
 	[32888] = "The Relics of Terokk",
 	[28664] = "Nitrin's Instructions",
+	-- On aux/NIT unlimited-vendor list, but BS reagent — never auto-sell.
+	[3857] = "Coal",
 }
 
 -- Vendors to avoid selling to
@@ -1338,25 +1340,192 @@ B.ExcludeVendors = {
 	['100995'] = "Auto-Hammer"
 }
 
--- Raven: the virtual bag shows items in a different (bag, slot) layout than the real
--- containers. GetContainerItemInfo is remapped for display, but UseContainerItem needs
--- the real coordinates - without this the vendor sold whatever happened to sit in the
--- display slot (not the gray item). Resolve display slots back to real ones and verify
--- the real slot still holds the same item before queuing it for sale.
 local function ResolveSaleSlot(bagID, slotID, itemLink)
-	local hooks = B.RavenVirtual_TestHooks
-	if not (hooks and hooks.slotMap) then return bagID, slotID end
+	return bagID, slotID
+end
 
-	local map = hooks.slotMap('bags')
-	local mapped = map and map[bagID * 1000 + slotID]
-	if not mapped then return bagID, slotID end
+-- Classic profession tools are Weapon / Miscellaneous (class 2, subclass 14).
+local function IsProfessionTool(classID, subclassID)
+	return classID == 2 and subclassID == 14
+end
 
-	local realLink = GetContainerItemLink(mapped.bag, mapped.slot)
-	if not realLink or realLink ~= itemLink then
-		return nil -- layout changed since the map was built
+-- Never auto-vendor these (grays and whites). Runs before unlimited-vendor bypass
+-- so Ankh / candles stay even when listed as maxcount=0.
+-- Raven often returns classID/subclassID = -1 for potions; name match covers that.
+local function IsVendorNeverSell(classID, subclassID, equipLoc, itemName)
+	classID = tonumber(classID)
+	subclassID = tonumber(subclassID)
+	-- Projectile (6): arrows / bullets
+	if classID == (LE_ITEM_CLASS_PROJECTILE or 6) then
+		return true
+	end
+	-- Container (1): bags / pouches
+	if classID == (LE_ITEM_CLASS_CONTAINER or 1) then
+		return true
+	end
+	-- Quiver (11): quivers / ammo pouches
+	if classID == (LE_ITEM_CLASS_QUIVER or 11) then
+		return true
+	end
+	-- Reagent (5): class reagents (Ankh, Soul Shard, Arcane Powder, …)
+	if classID == (LE_ITEM_CLASS_REAGENT or 5) then
+		return true
+	end
+	-- Weapon Thrown (2/16) or INVTYPE_THROWN
+	if (classID == (LE_ITEM_CLASS_WEAPON or 2) and subclassID == (LE_ITEM_WEAPON_THROWN or 16))
+		or equipLoc == 'INVTYPE_THROWN' then
+		return true
+	end
+	-- Shirts / tabards
+	if equipLoc == 'INVTYPE_BODY' or equipLoc == 'INVTYPE_TABARD' then
+		return true
+	end
+	-- Consumable subclasses when API reports them (Potion/Elixir/Flask/Scroll).
+	if (classID == (LE_ITEM_CLASS_CONSUMABLE or 0) or classID == -1)
+		and subclassID and subclassID >= 1 and subclassID <= 4 then
+		return true
+	end
+	-- Name fallback (enUS client): Raven potions often have empty subtype + classID -1.
+	if type(itemName) == 'string' and (
+		itemName:find('Potion', 1, true)
+		or itemName:find('Elixir', 1, true)
+		or itemName:find('Flask', 1, true)
+		or itemName:find('Scroll', 1, true)
+	) then
+		return true
+	end
+	return false
+end
+
+local function IsVendorExcluded(itemID)
+	if not itemID then
+		return false
+	end
+	if B.ExcludeGrays[itemID] then
+		return true
+	end
+	local ex = B.db.vendorGrays and B.db.vendorGrays.exclude
+	if not ex then
+		return false
+	end
+	return (ex[itemID] or ex[tostring(itemID)]) and true or false
+end
+
+local function IsVendorSellWhiteListed(itemID)
+	if not itemID then
+		return false
+	end
+	local list = B.db.vendorGrays and B.db.vendorGrays.sellWhite
+	if not list then
+		return false
+	end
+	return (list[itemID] or list[tostring(itemID)]) and true or false
+end
+
+local function ResolveVendorSellToken(token)
+	token = token and strtrim(token) or ''
+	if token == '' then
+		return nil
+	end
+	local id = tonumber(token:match('item:(%d+)')) or tonumber(token:match('^(%d+)$'))
+	if id then
+		local link = select(2, GetItemInfo(id))
+		return id, link or ('item:' .. id)
+	end
+	local name = token:match('^%[(.+)%]$') or token
+	local iid
+	if type(GetItemInfoInstant) == 'function' then
+		iid = GetItemInfoInstant(name)
+	end
+	if not iid then
+		local _, link = GetItemInfo(name)
+		if link then
+			iid = tonumber(link:match('item:(%d+)'))
+		end
+	end
+	if not iid then
+		return nil, name
+	end
+	local link = select(2, GetItemInfo(iid))
+	return iid, link or format('[%s]', name)
+end
+
+-- Parse links, numeric ids, and bracket lists: [Earthroot][Fadeleaf]
+function B:VendorSellWhiteAddFromString(text)
+	text = text and strtrim(text) or ''
+	if text == '' then
+		return 0, {}
+	end
+	B.db.vendorGrays = B.db.vendorGrays or {}
+	local list = B.db.vendorGrays.sellWhite
+	if not list then
+		list = {}
+		B.db.vendorGrays.sellWhite = list
 	end
 
-	return mapped.bag, mapped.slot
+	local tokens, seenTok = {}, {}
+	local function pushTok(tok)
+		tok = tok and strtrim(tok) or ''
+		if tok == '' or seenTok[tok] then
+			return
+		end
+		seenTok[tok] = true
+		tokens[#tokens + 1] = tok
+	end
+
+	for link in text:gmatch('|Hitem:%d+[^|]*|h%[[^%]]*%]|h') do
+		pushTok(link)
+	end
+	for name in text:gmatch('%[([^%]]+)%]') do
+		-- skip color/hex leftovers; names from |h[Name]|h already covered via link above
+		if not name:match('^|') then
+			pushTok('[' .. name .. ']')
+		end
+	end
+	for id in text:gmatch('item:(%d+)') do
+		pushTok(id)
+	end
+	-- bare id or single name without brackets
+	if #tokens == 0 then
+		pushTok(text)
+	end
+
+	local added, failed, seenId = 0, {}, {}
+	for i = 1, #tokens do
+		local id, store = ResolveVendorSellToken(tokens[i])
+		if id and not seenId[id] then
+			seenId[id] = true
+			local key = tostring(id)
+			if not list[key] and not list[id] then
+				list[key] = store
+				added = added + 1
+			end
+		elseif not id then
+			failed[#failed + 1] = store or tokens[i]
+		end
+	end
+	return added, failed
+end
+
+-- Non-gray: only items explicitly in sellWhite (any quality). Grays use the standard path.
+local function IsVendorSellListed(itemID, rarity, itemPrice, classID, bindType)
+	if not rarity or rarity == 0 then
+		return false -- grays: stock path only
+	end
+	if not IsVendorSellWhiteListed(itemID) then
+		return false
+	end
+	itemPrice = tonumber(itemPrice) or 0
+	if itemPrice <= 0 then
+		return false
+	end
+	if classID == 12 or bindType == 4 then
+		return false -- quest
+	end
+	if IsVendorExcluded(itemID) then
+		return false
+	end
+	return true
 end
 
 function B:GetGrays(vendor)
@@ -1366,14 +1535,18 @@ function B:GetGrays(vendor)
 		for slotID = 1, B:GetContainerNumSlots(bagID) do
 			local info = B:GetContainerItemInfo(bagID, slotID)
 			local itemLink = info.hyperlink
-			if itemLink and not info.hasNoValue and not B.ExcludeGrays[info.itemID] then
-				local _, _, rarity, _, _, _, _, _, _, _, itemPrice, classID, _, bindType = GetItemInfo(itemLink)
+			if itemLink and not info.hasNoValue and not IsVendorExcluded(info.itemID) then
+				local itemName, _, rarity, _, _, _, _, _, equipLoc, _, itemPrice, classID, subclassID, bindType = GetItemInfo(itemLink)
 
-				if rarity and rarity == 0 -- grays :o
-				and (classID ~= 12 or bindType ~= 4) -- Quest can be classID:12 or bindType:4
-				and (not E.Retail or not C_TransmogCollection_GetItemInfo(itemLink) or C_TransmogCollection_PlayerHasTransmogByItemInfo(itemLink)) then -- skip transmogable items
+				local isGray = rarity and rarity == 0
+					and (classID ~= 12 or bindType ~= 4)
+					and not IsVendorNeverSell(classID, subclassID, equipLoc, itemName)
+					and (not E.Retail or not C_TransmogCollection_GetItemInfo(itemLink) or C_TransmogCollection_PlayerHasTransmogByItemInfo(itemLink))
+				local isSellListed = rarity and IsVendorSellListed(info.itemID, rarity, itemPrice, classID, bindType)
+
+				if isGray or isSellListed then
 					local stackCount = info.stackCount or 1
-					local stackPrice = itemPrice * stackCount
+					local stackPrice = (itemPrice or 0) * stackCount
 					local saleBag, saleSlot = bagID, slotID
 
 					if vendor then
@@ -1408,7 +1581,12 @@ function B:VendorGrays(delete)
 	local npcID = not delete and NP:UnitNPCID('npc')
 	if B.ExcludeVendors[npcID] then return end
 
-	B:GetGrays(true)
+	-- Protect autosell: aux HDB lookup must not abort the whole vendor pass.
+	local okGet, errGet = pcall(B.GetGrays, B, true)
+	if not okGet then
+		E:Print('VendorGrays scan error: ' .. tostring(errGet))
+		return
+	end
 
 	local numItems = #B.SellFrame.Info.itemList
 	if numItems < 1 then return end
@@ -2800,6 +2978,72 @@ function B:Initialize()
 	--Creating vendor grays frame
 	B:CreateSellFrame()
 	B:RegisterEvent('MERCHANT_CLOSED')
+
+	-- Raven: /vendorwhite add|remove <link|id> | list
+	SLASH_ELVUIVENDORWHITE1 = '/vendorwhite'
+	SlashCmdList.ELVUIVENDORWHITE = function(msg)
+		msg = msg and strtrim(msg) or ''
+		B.db.vendorGrays = B.db.vendorGrays or {}
+		local vg = B.db.vendorGrays
+		vg.sellWhite = vg.sellWhite or {}
+		local cmd, rest = msg:match('^(%S+)%s*(.*)$')
+		cmd = cmd and strlower(cmd) or ''
+		if cmd == 'add' then
+			rest = rest and strtrim(rest) or ''
+			if rest == '' then
+				E:Print('Usage: /vendorwhite add [Earthroot][Fadeleaf] | itemLink | id')
+				return
+			end
+			local added, failed = B:VendorSellWhiteAddFromString(rest)
+			E:Print(('Vendor sell list: +%d'):format(added))
+			for i = 1, #failed do
+				E:Print('  unresolved: ' .. tostring(failed[i]))
+			end
+			return
+		end
+		if cmd == 'remove' then
+			rest = rest and strtrim(rest) or ''
+			if rest == '' then
+				E:Print('Usage: /vendorwhite remove [Name]|itemLink|id')
+				return
+			end
+			local removed = 0
+			local function drop(id)
+				if not id then return end
+				if vg.sellWhite[id] or vg.sellWhite[tostring(id)] then
+					vg.sellWhite[id] = nil
+					vg.sellWhite[tostring(id)] = nil
+					removed = removed + 1
+				end
+			end
+			for id in rest:gmatch('item:(%d+)') do
+				drop(tonumber(id))
+			end
+			for name in rest:gmatch('%[([^%]]+)%]') do
+				local iid = ResolveVendorSellToken('[' .. name .. ']')
+				drop(iid)
+			end
+			local bare = tonumber(rest:match('^(%d+)$'))
+			if bare then
+				drop(bare)
+			elseif removed == 0 then
+				local iid = ResolveVendorSellToken(rest)
+				drop(iid)
+			end
+			E:Print(('Vendor sell list: -%d'):format(removed))
+			return
+		end
+		if cmd == 'list' then
+			local n = 0
+			for key, value in pairs(vg.sellWhite) do
+				n = n + 1
+				E:Print(('  %s → %s'):format(tostring(key), tostring(value)))
+			end
+			E:Print(('Vendor sell-white: %d entries'):format(n))
+			return
+		end
+		E:Print('Usage: /vendorwhite add [Earthroot][Fadeleaf] | remove <id> | list')
+	end
 
 	--Bag Mover (We want it created even if Bags module is disabled, so we can use it for default bags too)
 	local BagFrameHolder = CreateFrame('Frame', nil, E.UIParent)

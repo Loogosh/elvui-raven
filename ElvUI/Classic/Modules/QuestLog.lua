@@ -2,8 +2,8 @@
 --
 -- Левая панель: зоны с количеством квестов "(n)", квесты с уровнем и отступом,
 -- маркер "*" только у отслеживаемых, выполненные приглушены.
--- Правая панель: заголовок квеста, ПОД ним кнопка Show, ниже — цели и описание.
--- Shift+клик: чат открыт → ссылка, иначе → трек; Ctrl+клик — трек. Show: Questie/SQL.
+-- Right panel: quest title, Show + Link under it, then objectives/description.
+-- Shift+click: chat open → link, else track; Ctrl+click → track. Show: Questie/SQL.
 
 local E = unpack(ElvUI)
 if type(E) ~= 'table' then return end
@@ -35,7 +35,7 @@ local ClearCursor = ClearCursor
 local CursorHasItem = CursorHasItem
 local GetItemInfo = GetItemInfo
 
-local frame, listContent, listScroll, detailTitle, detailText, detailContent, showBtn, rewardText
+local frame, listContent, listScroll, detailTitle, detailText, detailContent, showBtn, linkBtn, rewardText
 local rewardLabel, choiceLabel, rewardsHeader, rewardHost
 local rewardSlots, choiceSlots, objItemSlots = {}, {}, {}
 local objItemHost
@@ -858,17 +858,17 @@ end
 local function showOnMap()
 	local questID = currentQuestID()
 	if questID == 0 then
-		E:Print('Quest Log: выберите задание в списке.')
+		E:Print('Quest Log: select a quest in the list.')
 		return
 	end
 	local map = questieMap()
 	if not map then
-		E:Print('Quest Log: Questie не найден.')
+		E:Print('Quest Log: Questie not found.')
 		return
 	end
 	local ok, frames = pcall(map.GetFramesForQuest, map, questID)
 	if not ok or type(frames) ~= 'table' then
-		E:Print('Quest Log: у Questie нет иконок для этого задания.')
+		E:Print('Quest Log: Questie has no icons for this quest.')
 		return
 	end
 
@@ -890,7 +890,7 @@ local function showOnMap()
 	target = target or fallback
 	if not target then
 		if showSql(questID) then return end
-		E:Print('Quest Log: нет координат ни в Questie, ни в SQL-базе.')
+		E:Print('Quest Log: no coordinates in Questie or SQL.')
 		return
 	end
 
@@ -898,9 +898,27 @@ local function showOnMap()
 	local pctY = target.y and (target.y / 100) or nil
 	local opened = openWorldMapAt(target.UiMapID, pctX, pctY)
 	if not opened then
-		E:Print('Quest Log: не удалось открыть карту.')
+		E:Print('Quest Log: failed to open the map.')
 	else
 		showMapRing(target.UiMapID, pctX, pctY)
+	end
+end
+
+-- Print RavenCraft DB URL into local chat as ElvUI |Hurl: hyperlink (click → edit box, Ctrl+C).
+local function linkQuest()
+	local questID = currentQuestID()
+	if questID == 0 then
+		E:Print('Quest Log: select a quest in the list.')
+		return
+	end
+	local url = string.format('https://database.ravencraft.io/quest/%d', questID)
+	local CH = E:GetModule('Chat', true)
+	local msg = (CH and CH.PrintURL) and CH:PrintURL(url) or ('|cFFFFFFFF[|Hurl:' .. url .. '|h' .. url .. '|h]|r')
+	local cf = DEFAULT_CHAT_FRAME or ChatFrame1
+	if cf and cf.AddMessage then
+		cf:AddMessage(msg)
+	else
+		print(url)
 	end
 end
 
@@ -1257,9 +1275,20 @@ local function makeItemSlot(parent, name)
 		GameTooltip:Show()
 	end)
 	b:SetScript('OnLeave', GameTooltip_Hide)
+	-- Shift+LMB: HandleModifiedItemClick (RIDB hooks it). Direct ChatEdit_InsertLink
+	-- skipped RIDB and only inserted a chat link.
 	b:SetScript('OnClick', function(self)
-		if IsShiftKeyDown and IsShiftKeyDown() and self.link and ChatEdit_InsertLink then
-			ChatEdit_InsertLink(self.link)
+		if not (IsShiftKeyDown and IsShiftKeyDown()) then return end
+		local link = self.link
+		if not link and self.itemID and GetItemInfo then
+			local _, l = GetItemInfo(self.itemID)
+			link = l
+		end
+		if not link then return end
+		if HandleModifiedItemClick then
+			HandleModifiedItemClick(link)
+		elseif ChatEdit_InsertLink then
+			ChatEdit_InsertLink(link)
 		end
 	end)
 	b:Hide()
@@ -1774,10 +1803,14 @@ function QL:Create()
 	detailTitle:SetPoint('TOPRIGHT', -8, -6)
 	detailTitle:SetText('')
 
-	-- Show ПОД заголовком квеста, как в pfQuest
+	-- Show under title (left); Link on the right edge of the detail pane.
 	showBtn = elvButton(right, 'Show', 64)
 	showBtn:SetPoint('TOPLEFT', 8, -26)
 	showBtn:SetScript('OnClick', showOnMap)
+
+	linkBtn = elvButton(right, 'Link', 64)
+	linkBtn:SetPoint('TOPRIGHT', -8, -26)
+	linkBtn:SetScript('OnClick', linkQuest)
 
 	-- блок наград внизу правой панели (ячейки + XP/money справа)
 	rewardHost = CreateFrame('Frame', nil, right)

@@ -20,6 +20,8 @@ P.general = {
 	autoRepair = 'NONE',
 	autoTrackReputation = false,
 	autoAcceptInvite = false,
+	-- Raven: CinderTweaks LootWarnings — skip BoP bind / Need-Greed bind popups (solo+group)
+	autoConfirmLootBind = true,
 	hideErrorFrame = true,
 	hideZoneText = false,
 	enhancedPvpMessages = true,
@@ -327,14 +329,6 @@ P.databars.azerite.hideAtMaxLevel = true
 
 --Bags
 P.bags = {
-	-- Тихий open/close сумок при входе: firstOpen + secure /use до боя.
-	ravenWarmOnLogin = true,
-	ravenVirtual = {
-		enable = false,
-		autoSpecialty = true,
-		pins = {},
-		pinsBank = {},
-	},
 	sortInverted = true,
 	bagSize = 34,
 	bagButtonSpacing = 1,
@@ -421,6 +415,10 @@ P.bags = {
 		interval = 0.2,
 		details = false,
 		progressBar = true,
+		-- Non-grays: only itemIDs in sellWhite (any quality). Empty = no non-gray auto-sell.
+		sellWhite = {},
+		-- itemID → link/name; never auto-sold among grays (hard ExcludeGrays + this)
+		exclude = {},
 	},
 	split = {
 		bagSpacing = 5,

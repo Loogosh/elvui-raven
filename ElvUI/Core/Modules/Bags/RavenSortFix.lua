@@ -40,9 +40,12 @@
 --   банк:   Sort → RavenSortBags('bank');            Stack → RavenStack('bank')
 --           Shift+Stack → RavenStack('bank', 'bags')
 --
--- Порядок фаз сортировки: состакивание → спец-сумки (наполнить и разложить внутри) →
--- раскладка обычных контейнеров. План считается по виртуальной доске и обновляется
--- после каждого хода, поэтому не ссылается на устаревшие слоты.
+-- Порядок фаз сортировки:
+--   A merge → C спец-сумки (наполнить + раскладка) → обычные:
+--     B только ходы в пустые (+ сброс блокеров в хвост) → D свопы (лимит BATCH/2 за
+--     волну плана; остаток добивает rebuild очереди). Спец-сумки ДО обычных: иначе
+--     трава уезжает в пустой обычный слот и потом снова в Herb Bag (лишние ходы).
+-- План на виртуальной доске; после провала пачки — пересчёт с живого scan.
 
 local E = unpack(ElvUI)
 local B = E:GetModule('Bags')
@@ -71,9 +74,13 @@ local BANK_BAG_LAST = BANK_BAG_FIRST + 5     -- 10, как B.BankFrame.BagIDs
 
 -- Тайминги (замерены на 1.14.2)
 local BATCH = 48
-local WAIT = 0.3
-local POLL = 0.05
+local WAIT = 0.15 -- was 0.3; landed check usually finishes on first POLL
+local POLL = 0.03
 local MAX_STALLS = 25
+-- After a batch, link may already match while locked is still true. Next Pickup
+-- on a soft-locked slot can hard-lock until /reload (any item, not bag-class).
+local UNLOCK_POLL = 0.05
+local UNLOCK_WAIT = 1.5
 
 -- Банк обрабатывает взятие не в том же кадре: замерено — ход «взял и бросил» в одном
 -- кадре отменяется и предмет возвращается, а с паузой 0.05 с проходит. Поэтому ходы,
@@ -427,13 +434,16 @@ local function placeOnBoard(board, moves, want, targetKey, why)
   end
   if board[fromKey] ~= want then return false end
 
+  -- Same itemID: never emit a client move just to reorder by stack size (churn).
+  -- Equal counts → board-only identity swap. Unequal → leave physical stacks as-is
+  -- (atDest treats same id as satisfied). Hole-filling is empty-phase / repairPacking,
+  -- not a same-id swap (L-74: soft-swap + later empty move desynced the board).
   if targetItem and targetItem.itemID and targetItem.itemID == want.itemID then
-    -- Одинаковые предметы: место уже занято таким же. Переставлять их — в том числе
-    -- «сортировать по размеру стопки» — незачем: это и была лишняя тусовка.
-    -- Слияние неполных стопок делает отдельная фаза до раскладки.
-    board[targetKey], board[fromKey] = want, targetItem
-    want.bag, want.slot = slotBag(targetKey), slotNum(targetKey)
-    targetItem.bag, targetItem.slot = slotBag(fromKey), slotNum(fromKey)
+    if targetItem.count == want.count then
+      board[targetKey], board[fromKey] = want, targetItem
+      want.bag, want.slot = slotBag(targetKey), slotNum(targetKey)
+      targetItem.bag, targetItem.slot = slotBag(fromKey), slotNum(fromKey)
+    end
     return false
   end
 
@@ -546,58 +556,187 @@ local function moveToEmpty(board, moves, item, toKey, why)
   return true
 end
 
+-- After layout: force items into slots[1..#items] with no gaps (safety net).
+local function repairPacking(board, moves, items, slots, why)
+  if #items == 0 or #slots == 0 then return end
+  for i = 1, #items do
+    local want = items[i]
+    local target = slots[i]
+    if want and target and board[target] ~= want and not want.locked then
+      placeOnBoard(board, moves, want, target, why)
+    end
+  end
+  for i = 1, #items do
+    local target = slots[i]
+    if target and not board[target] then
+      for j = #slots, i + 1, -1 do
+        local key = slots[j]
+        local it = key and board[key]
+        if it and not it.locked then
+          moveToEmpty(board, moves, it, target, 'уплотнить')
+          break
+        end
+      end
+    end
+  end
+end
+
 -- Прямая раскладка: каждый слот получает свой предмет (обмен / ход в пустой).
 local function planLayoutDirect(board, moves, items, slots, whyPlace)
   for i = 1, #items do
     placeOnBoard(board, moves, items[i], slots[i], whyPlace)
   end
+  repairPacking(board, moves, items, slots, whyPlace)
 end
 
--- Раскладка через хвост-буферы: сброс блока → возврат на финалы.
-local function planLayoutWithBuffers(board, moves, items, slots, whyPlace, whyBuf)
-  local destKey = {}
+local function layoutDestMaps(items, slots)
+  local destKey, bufferKeys, isBuffer = {}, {}, {}
   for i = 1, #items do destKey[items[i]] = slots[i] end
-
-  local bufferKeys, isBuffer = {}, {}
   for i = #items + 1, #slots do
     bufferKeys[#bufferKeys + 1] = slots[i]
     isBuffer[slots[i]] = true
   end
+  return destKey, bufferKeys, isBuffer
+end
 
-  local function settleEquivalent()
+local function atDestKey(board, destKey, item)
+  local target = destKey[item]
+  if not target then return true end
+  if findOnBoard(board, item) == target then return true end
+  local occ = board[target]
+  -- Same itemID already occupies the slot → good enough (no count reshuffle).
+  return occ and item.itemID and occ.itemID == item.itemID
+end
+
+local function settleEquivalentCounts(board, destKey)
+  for item, target in pairs(destKey) do
+    local occ = board[target]
+    if occ and occ ~= item and item.itemID and occ.itemID == item.itemID
+       and occ.count == item.count then
+      local fromKey = findOnBoard(board, item)
+      if fromKey and fromKey ~= target then
+        board[target], board[fromKey] = item, occ
+        item.bag, item.slot = slotBag(target), slotNum(target)
+        occ.bag, occ.slot = slotBag(fromKey), slotNum(fromKey)
+      end
+    end
+  end
+end
+
+-- Phase B: only empty destinations (+ dump blockers into free tail slots).
+local function planLayoutEmptyOnly(board, moves, items, slots, whyPlace, whyBuf)
+  local destKey, bufferKeys, isBuffer = layoutDestMaps(items, slots)
+  for _ = 1, (#slots + 1) * 4 do
+    settleEquivalentCounts(board, destKey)
+    local progressed = false
+
+    for item, target in pairs(destKey) do
+      if not item.locked and not atDestKey(board, destKey, item) and not board[target] then
+        if moveToEmpty(board, moves, item, target, whyPlace) then progressed = true end
+      end
+    end
+
+    local freeBuf = {}
+    for _, bk in ipairs(bufferKeys) do
+      if not board[bk] then freeBuf[#freeBuf + 1] = bk end
+    end
+    local fi = 1
     for item, target in pairs(destKey) do
       local occ = board[target]
-      if occ and occ ~= item and item.itemID and occ.itemID == item.itemID then
-        local fromKey = findOnBoard(board, item)
-        if fromKey and fromKey ~= target then
-          board[target], board[fromKey] = item, occ
-          item.bag, item.slot = slotBag(target), slotNum(target)
-          occ.bag, occ.slot = slotBag(fromKey), slotNum(fromKey)
+      if occ and occ ~= item and not occ.locked and destKey[occ] ~= target
+         and not atDestKey(board, destKey, occ) and freeBuf[fi] then
+        if moveToEmpty(board, moves, occ, freeBuf[fi], whyBuf) then
+          fi = fi + 1
+          progressed = true
+        end
+      end
+    end
+
+    -- Also dump misplaced field items into buffers to free their slots for later empties.
+    if fi <= #freeBuf then
+      for item in pairs(destKey) do
+        if fi > #freeBuf then break end
+        if not item.locked and not atDestKey(board, destKey, item) then
+          local key = findOnBoard(board, item)
+          if key and not isBuffer[key] and board[destKey[item]] then
+            if moveToEmpty(board, moves, item, freeBuf[fi], whyBuf) then
+              fi = fi + 1
+              progressed = true
+            end
+          end
+        end
+      end
+    end
+
+    if not progressed then break end
+  end
+end
+
+-- Phase D: swaps only, capped (Guda-style maxSwaps = floor(BATCH/2)).
+-- Remaining disorder is left for the next rebuildQueue wave after this batch runs.
+local function planLayoutSwapsCapped(board, moves, items, slots, whyPlace, maxSwaps)
+  local destKey = layoutDestMaps(items, slots)
+  local swaps = 0
+  maxSwaps = maxSwaps or math.max(1, math.floor(BATCH / 2))
+  for _ = 1, (#items + 1) * 2 do
+    if swaps >= maxSwaps then break end
+    settleEquivalentCounts(board, destKey)
+    local progressed = false
+    for i = 1, #items do
+      if swaps >= maxSwaps then break end
+      local want = items[i]
+      if want and not want.locked and not atDestKey(board, destKey, want) then
+        local nBefore = #moves
+        if placeOnBoard(board, moves, want, slots[i], whyPlace) then
+          local m = moves[#moves]
+          if m and not m.empty then swaps = swaps + 1 end
+          progressed = true
+        elseif #moves == nBefore then
+          -- soft noop or failed
+        else
+          progressed = true
+        end
+      end
+    end
+    if not progressed then break end
+  end
+end
+
+-- Preferred layout: B empty-first, then D capped swaps, then pack holes with empties.
+local function planLayoutPhased(board, moves, items, slots, whyPlace, whyBuf)
+  planLayoutEmptyOnly(board, moves, items, slots, whyPlace, whyBuf)
+  planLayoutSwapsCapped(board, moves, items, slots, whyPlace, math.max(1, math.floor(BATCH / 2)))
+  -- Empty-only packing (no new uncapped swap storm).
+  for i = 1, #items do
+    local target = slots[i]
+    if target and not board[target] then
+      for j = #slots, i + 1, -1 do
+        local it = board[slots[j]]
+        if it and not it.locked then
+          moveToEmpty(board, moves, it, target, 'уплотнить')
+          break
         end
       end
     end
   end
+end
 
-  local function atDest(item)
-    local target = destKey[item]
-    if not target then return true end
-    if findOnBoard(board, item) == target then return true end
-    local occ = board[target]
-    return occ and item.itemID and occ.itemID == item.itemID
-  end
+-- Раскладка через хвост-буферы: сброс блока → возврат на финалы (legacy candidate).
+local function planLayoutWithBuffers(board, moves, items, slots, whyPlace, whyBuf)
+  local destKey, bufferKeys, isBuffer = layoutDestMaps(items, slots)
 
   for _ = 1, (#slots + 1) * 4 do
-    settleEquivalent()
+    settleEquivalentCounts(board, destKey)
 
     local pending = false
     for item in pairs(destKey) do
-      if not atDest(item) then pending = true break end
+      if not atDestKey(board, destKey, item) then pending = true break end
     end
     if not pending then break end
 
     local field = {}
     for item in pairs(destKey) do
-      if not item.locked and not atDest(item) then
+      if not item.locked and not atDestKey(board, destKey, item) then
         local key = findOnBoard(board, item)
         if key and not isBuffer[key] then field[#field + 1] = item end
       end
@@ -616,7 +755,7 @@ local function planLayoutWithBuffers(board, moves, items, slots, whyPlace, whyBu
 
     local placed = 0
     for item, target in pairs(destKey) do
-      if not item.locked and not atDest(item) and not board[target] then
+      if not item.locked and not atDestKey(board, destKey, item) and not board[target] then
         if moveToEmpty(board, moves, item, target, whyPlace) then
           placed = placed + 1
         end
@@ -634,6 +773,7 @@ local function planLayoutWithBuffers(board, moves, items, slots, whyPlace, whyBu
       if not progressed then break end
     end
   end
+  repairPacking(board, moves, items, slots, whyPlace)
 end
 
 -- Оценка числа раундов исполнения под правилом клиента: в одном раунде
@@ -692,10 +832,14 @@ local function restoreBoard(board, snapKeys, snapItems, items)
 end
 
 -- Выбираем более дешёвый план: меньше раундов, при равенстве — меньше ходов.
--- Обмены (прямая раскладка) часто укладываются в 1–2 пачки; буфер удваивает
--- ходы и выгоден, когда прямая даёт длинную цепочку по пустым слотам.
+-- Кандидаты: phased (B empty → D capped swaps), буфер, прямая.
 local function planLayoutBest(board, moves, items, slots, whyPlace, whyBuf)
   local snapKeys, snapItems = snapshotBoard(board, items)
+
+  local phased = {}
+  planLayoutPhased(board, phased, items, slots, whyPlace, whyBuf)
+  local phasedRounds = estimateRounds(phased)
+  restoreBoard(board, snapKeys, snapItems, items)
 
   local direct = {}
   planLayoutDirect(board, direct, items, slots, whyPlace)
@@ -707,15 +851,24 @@ local function planLayoutBest(board, moves, items, slots, whyPlace, whyBuf)
   local bufRounds = estimateRounds(buffered)
   restoreBoard(board, snapKeys, snapItems, items)
 
-  local useBuf = bufRounds < directRounds
-    or (bufRounds == directRounds and #buffered < #direct)
-  if useBuf then
+  local bestName, bestMoves, bestRounds = 'phased', phased, phasedRounds
+  local function consider(name, plan, rounds)
+    if rounds < bestRounds or (rounds == bestRounds and #plan < #bestMoves) then
+      bestName, bestMoves, bestRounds = name, plan, rounds
+    end
+  end
+  consider('прямая', direct, directRounds)
+  consider('буфер', buffered, bufRounds)
+
+  if bestName == 'phased' then
+    planLayoutPhased(board, moves, items, slots, whyPlace, whyBuf)
+  elseif bestName == 'буфер' then
     planLayoutWithBuffers(board, moves, items, slots, whyPlace, whyBuf)
   else
     planLayoutDirect(board, moves, items, slots, whyPlace)
   end
-  log(format('раскладка: %s (прямая %d ход/%d раунд, буфер %d ход/%d раунд)',
-    useBuf and 'буфер' or 'прямая', #direct, directRounds, #buffered, bufRounds))
+  log(format('раскладка: %s (phased %d/%d, прямая %d/%d, буфер %d/%d)',
+    bestName, #phased, phasedRounds, #direct, directRounds, #buffered, bufRounds))
 end
 
 -- 1.5. Порядок внутри специализированной сумки.
@@ -725,9 +878,15 @@ local function planSpecialtySort(bags, list, board, moves, inverted)
     if info.mask ~= 0 then
       local bagItems, bagSlots = {}, {}
       for _, slot in ipairs(info.slots) do
-        bagSlots[#bagSlots + 1] = slotKey(bag, slot)
-        local item = board[slotKey(bag, slot)]
-        if item then bagItems[#bagItems + 1] = item end
+        local key = slotKey(bag, slot)
+        local item = board[key]
+        -- Client-locked slot: keep as obstacle, not in layout ribbon.
+        if item and item.locked then
+          -- skip
+        else
+          bagSlots[#bagSlots + 1] = key
+          if item then bagItems[#bagItems + 1] = item end
+        end
       end
       desiredOrder(bagItems)
       if inverted then bagSlots = reverseList(bagSlots) end
@@ -743,9 +902,14 @@ local function planNormalSort(bags, list, board, moves, inverted)
     local info = bags[bag]
     if info.mask == 0 then
       for _, slot in ipairs(info.slots) do
-        slots[#slots + 1] = slotKey(bag, slot)
-        local item = board[slotKey(bag, slot)]
-        if item then normal[#normal + 1] = item end
+        local key = slotKey(bag, slot)
+        local item = board[key]
+        if item and item.locked then
+          -- client-locked obstacle — not in ribbon
+        else
+          slots[#slots + 1] = key
+          if item then normal[#normal + 1] = item end
+        end
       end
     end
   end
@@ -914,7 +1078,7 @@ local function finish()
   if job.mode == 'sort' and job.specialtyOnly then
     text = format('Спец-сумки: ходов %d за %.1f с.', job.done, elapsed)
   elseif job.mode == 'sort' then
-    text = format('Сортировка готова: ходов %d за %.1f с.', job.done, elapsed)
+    text = format('Сортировка готова: выполнено %d ходов за %.1f с.', job.done, elapsed)
   elseif job.mode == 'stack' then
     text = format('Стопки собраны: ходов %d за %.1f с.', job.done, elapsed)
   else
@@ -935,8 +1099,17 @@ local function finish()
       clearCursor(containers)
     end
     local stuck = lockedItems(containers)
-    if #stuck == 0 or waited >= 1.0 then
-      if not quiet and #stuck > 0 then
+    if #stuck == 0 then
+      if type(onFinish) == 'function' then
+        local ok, err = pcall(onFinish)
+        if not ok then
+          log('onFinish: ' .. tostring(err))
+        end
+      end
+      return
+    end
+    if waited >= UNLOCK_WAIT then
+      if not quiet then
         reportLockedLeft(containers)
       end
       if type(onFinish) == 'function' then
@@ -947,10 +1120,10 @@ local function finish()
       end
       return
     end
-    waited = waited + 0.05
-    C_Timer.After(0.05, settle)
+    waited = waited + UNLOCK_POLL
+    C_Timer.After(UNLOCK_POLL, settle)
   end
-  C_Timer.After(0.05, settle)
+  C_Timer.After(UNLOCK_POLL, settle)
 end
 
 local function rebuildQueue()
@@ -1018,7 +1191,28 @@ verifyBatch = function(batch, executedSet)
 
   -- Пустую очередь не завершаем здесь: runBatch сам решит — это конец фазы 1
   -- (тогда строится раскладка) или конец работы.
-  C_Timer.After(0.05, runBatch)
+  -- Wait for client unlock before next Pickup wave (L-75: rapid pick while locked → hard-lock).
+  -- First check is immediate: no tax when nothing is locked (was +0.05s every batch).
+  local waited = 0
+  local function waitUnlockThenContinue()
+    if not job then return end
+    if GetCursorInfo() == 'item' then
+      clearCursor(job.containers)
+    end
+    local stuck = lockedItems(job.containers)
+    if #stuck == 0 then
+      C_Timer.After(0.02, runBatch)
+      return
+    end
+    if waited >= UNLOCK_WAIT then
+      reportStuck('после пачки', stuck)
+      job = nil
+      return
+    end
+    waited = waited + UNLOCK_POLL
+    C_Timer.After(UNLOCK_POLL, waitUnlockThenContinue)
+  end
+  waitUnlockThenContinue()
 end
 
 runBatch = function()
@@ -1026,12 +1220,29 @@ runBatch = function()
 
   if #job.queue == 0 then
     if job.mode == 'sort' and job.stage == 1 and not job.specialtyOnly then
-      -- Фаза состакивания и спец-сумм закончена: раскладку строим по свежему обзору.
+      -- Фаза A+C закончена: раскладка B→D по свежему обзору.
       job.stage = 2
+      job.layoutWaves = 0
       job.queue = buildPlan(job.containers, 2)
       if #job.queue > 0 then
-        C_Timer.After(0.2, runBatch)
+        if not job.quiet then
+          E:Print(format('Раскладка: %d ходов…', #job.queue))
+        end
+        C_Timer.After(0.08, runBatch)
         return
+      end
+    end
+    -- Phased layout caps swaps per wave; keep rebuilding until stable or wave limit.
+    if job.mode == 'sort' and job.stage == 2 and not job.specialtyOnly then
+      job.layoutWaves = (job.layoutWaves or 0) + 1
+      if job.layoutWaves < 8 then
+        local more = buildPlan(job.containers, 2)
+        if #more > 0 then
+          job.queue = more
+          log(format('раскладка: волна %d, ещё ходов %d', job.layoutWaves, #more))
+          C_Timer.After(0.05, runBatch)
+          return
+        end
       end
     end
     finish()
@@ -1044,15 +1255,29 @@ runBatch = function()
     return
   end
 
-  local batch = {}
-  for i = 1, min(BATCH, #job.queue) do
-    batch[i] = table.remove(job.queue, 1)
+  -- SortBags (кнопка pfUI): за один кадр все пары, чьи слоты ещё не заняты
+  -- этим кадром; конфликтующие остаются на следующий тик. Префиксный break
+  -- оставлял 1 ход на цепочку (170 ходов / 18 с при 5 пустых).
+  local batch, blockedRound, filledRound = {}, {}, {}
+  local i = 1
+  while i <= #job.queue and #batch < BATCH do
+    local m = job.queue[i]
+    local to = slotKey(m.toBag, m.toSlot)
+    local from = slotKey(m.fromBag, m.fromSlot)
+    if blockedRound[to] or blockedRound[from] or filledRound[to] then
+      i = i + 1
+    else
+      table.remove(job.queue, i)
+      batch[#batch + 1] = m
+      filledRound[to] = true
+      blockedRound[from] = true
+      if not m.empty then blockedRound[to] = true end
+    end
   end
 
   local executedSet = {}
 
-  -- Опрос готовности вместо фиксированного ожидания: каждые 0.05 с проверяем,
-  -- легли ли предметы пачки, и идём дальше сразу. Верхняя граница — WAIT.
+  -- Опрос готовности: короткий POLL, потолок WAIT.
   local function waitForBatch()
     local waited = 0
     local function waitLanded()
@@ -1122,7 +1347,8 @@ runBatch = function()
   -- рвём буферами: кусок цепочки переносим в свободные слоты (кадр A), затем разом
   -- ставим на конечные места (кадр B). Каждый буферный предмет едет дважды, зато
   -- кадров в цепочке становится в разы меньше, а не по одному на предмет.
-  local CHAIN_DELAY = 0.02
+  -- 0.05: tighter 0.02 after specialty fills correlated with hard-locks (L-75).
+  local CHAIN_DELAY = 0.05
 
   local function moveItem(fromBag, fromSlot, toBag, toSlot, link)
     if GetCursorInfo() == 'item' then return false end
@@ -1296,7 +1522,13 @@ local function startText(spec)
   if spec.mode == 'sort' and spec.specialtyOnly then
     return format('Доливаю спец-сумки (%s): ходов %d.', where, #job.queue)
   elseif spec.mode == 'sort' then
-    return format('Сортирую %s: ходов %d, пачками по %d.', where, #job.queue, BATCH)
+    -- Stage 1 queue only (merge+specialty). Layout is planned after that on a fresh
+    -- scan — so the first number is NOT the final move count (was confusing: 22→33).
+    if job.stage == 1 then
+      return format('Сортирую %s… (сейчас стек/спец: %d; раскладка — следующим шагом)',
+        where, #job.queue)
+    end
+    return format('Сортирую %s: раскладка %d ходов…', where, #job.queue)
   elseif spec.mode == 'stack' then
     return format('Состакиваю %s: ходов %d.', where, #job.queue)
   end

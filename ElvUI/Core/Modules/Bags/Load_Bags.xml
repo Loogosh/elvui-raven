@@ -4,6 +4,5 @@
 	<Script file='RavenSort.lua'/>
 	<Script file='Sort.lua'/>
 	<Script file='RavenSortFix.lua'/>
-	<Script file='RavenVirtualBag.lua'/>
 	<Script file='RavenBagDebug.lua'/>
 </Ui>

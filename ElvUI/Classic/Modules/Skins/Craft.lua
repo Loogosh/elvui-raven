@@ -104,15 +104,9 @@ local function setRavenCraftExtras(enabled)
 	if frame._ravenAnnounce then frame._ravenAnnounce:SetShown(show) end
 	-- Beast filter bar stays hidden until a non-recursive list path is ready (L-46).
 	if frame._ravenBeastFilters then frame._ravenBeastFilters:Hide() end
-	if not show then
-		for i = STOCK_DISPLAYED + 1, DISPLAYED do
-			local btn = _G['Craft' .. i]
-			if btn then btn:Hide() end
-		end
-		_G.CRAFTS_DISPLAYED = STOCK_DISPLAYED
-	else
-		_G.CRAFTS_DISPLAYED = DISPLAYED
-	end
+	-- Keep 18 list rows for Beast Training too (stock CraftFrame_Update reads CRAFTS_DISPLAYED).
+	-- Do not hide Craft9–18: that forced the old 8-row cap.
+	_G.CRAFTS_DISPLAYED = DISPLAYED
 end
 
 -- Raven craftType: none = not known yet, used = already known. Level gate → unavailable.
@@ -709,6 +703,9 @@ local function ravenCraftUpdate()
 
 	local offset = FauxScrollFrame_GetOffset(_G.CraftListScrollFrame) or 0
 	local selection = GetCraftSelectionIndex() or 0
+	if _G.CraftHighlightFrame then
+		_G.CraftHighlightFrame:Hide()
+	end
 
 	for i = 1, DISPLAYED do
 		local btn = _G['Craft' .. i]
@@ -730,15 +727,40 @@ local function ravenCraftUpdate()
 			if fs and fs.SetTextColor then
 				fs:SetTextColor(color.r, color.g, color.b)
 			end
+			if not btn.ravenHeaderBg then
+				local bg = btn:CreateTexture(nil, 'BACKGROUND')
+				bg:SetAllPoints(btn)
+				bg:SetColorTexture(0.40, 0.30, 0.05, 0.55)
+				btn.ravenHeaderBg = bg
+			end
 			if craftType == 'header' then
+				btn.ravenHeaderBg:Show()
 				btn:SetNormalTexture(isExpanded and E.Media.Textures.MinusButton or E.Media.Textures.PlusButton)
 			else
+				btn.ravenHeaderBg:Hide()
 				btn:SetNormalTexture('')
 			end
 			if idx == selection and _G.CraftHighlightFrame then
-				_G.CraftHighlightFrame:Show()
-				_G.CraftHighlightFrame:SetPoint('TOPLEFT', btn, 'TOPLEFT', 0, 0)
-				_G.CraftHighlightFrame:SetPoint('BOTTOMRIGHT', btn, 'BOTTOMRIGHT', 0, 0)
+				local hf = _G.CraftHighlightFrame
+				hf:Show()
+				hf:ClearAllPoints()
+				hf:SetPoint('TOPLEFT', btn, 'TOPLEFT', 0, 0)
+				hf:SetPoint('BOTTOMRIGHT', btn, 'BOTTOMRIGHT', 0, 0)
+				if not hf.ravenSelectBg then
+					local bg = hf:CreateTexture(nil, 'ARTWORK')
+					bg:SetAllPoints(hf)
+					bg:SetColorTexture(0.18, 0.38, 0.65, 0.28)
+					hf.ravenSelectBg = bg
+				end
+				hf.ravenSelectBg:SetColorTexture(0.18, 0.38, 0.65, 0.28)
+				hf.ravenSelectBg:Show()
+				local hl = _G.CraftHighlight
+				if hl then
+					hl:SetTexture(E.Media.Textures.Highlight)
+					hl:SetVertexColor(0.40, 0.60, 0.90)
+					hl:SetAlpha(0.35)
+					hl:SetAllPoints(hf)
+				end
 			end
 			btn:Show()
 		elseif btn then
@@ -956,6 +978,13 @@ local function layoutWide(frame)
 		detail:SetPoint('BOTTOMRIGHT', frame, 'BOTTOMRIGHT', -36, 48)
 	end
 
+	-- Stock y=86 sits inside the tall 18-row list; park under the list (scrollbar bottom).
+	local ptsText = _G.CraftFramePointsText
+	if ptsText and list then
+		ptsText:ClearAllPoints()
+		ptsText:SetPoint('TOPLEFT', list, 'BOTTOMLEFT', 80, -6)
+	end
+
 	if _G.CraftCancelButton then
 		_G.CraftCancelButton:ClearAllPoints()
 		_G.CraftCancelButton:SetPoint('BOTTOMRIGHT', frame, 'BOTTOMRIGHT', -20, 16)
@@ -1042,9 +1071,11 @@ function S:SkinCraft()
 			if origUpdate then origUpdate(...) end
 			return
 		end
-		-- Beast Training: only stock Update (custom list drew STACK_OVERFLOW via FauxScroll/SetSelection).
+		-- Beast Training: stock Update only (custom beastCraftUpdate → STACK_OVERFLOW, L-46).
+		-- CRAFTS_DISPLAYED=18 + Craft9–18 buttons — same as professions.
 		if isBeastTrainingCraftUI() then
 			setRavenCraftExtras(false)
+			ensureCraftButtons()
 			if origUpdate then origUpdate(...) end
 			return
 		end
@@ -1057,6 +1088,7 @@ function S:SkinCraft()
 		ensureCraftButtons()
 		if isBeastTrainingCraftUI() then
 			setRavenCraftExtras(false)
+			ensureCraftButtons()
 			if filter.makeable and CraftOnlyShowMakeable then
 				-- Have Mats на Beast Training не нужен и на Raven может подвесить клиент.
 				suppressRavenCraftUpdate = true

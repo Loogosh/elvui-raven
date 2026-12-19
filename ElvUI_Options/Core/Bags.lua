@@ -24,13 +24,6 @@ Bags.args.general.args.currencyFormat = ACH:Select(L["Currency Format"], L["The 
 Bags.args.general.args.moneyFormat = ACH:Select(L["Gold Format"], L["The display format of the money text that is shown at the top of the main bag."], 3, { SMART = L["Smart"], FULL = L["Full"], SHORT = L["SHORT"], SHORTSPACED = L["Short (Whole Numbers Spaced)"], SHORTINT = L["Short (Whole Numbers)"], CONDENSED = L["Condensed"], CONDENSED_SPACED = L["Condensed (Spaced)"], BLIZZARD = L["Blizzard Style"], BLIZZARD2 = L["Blizzard Style"].." 2", HIDE = L["Hide"] }, nil, nil, nil, function(info, value) E.db.bags[info[#info]] = value B:UpdateGoldText() end)
 Bags.args.general.args.moneyCoins = ACH:Toggle(L["Show Coins"], L["Use coin icons instead of colored text."], 4, nil, nil, nil, nil, function(info, value) E.db.bags[info[#info]] = value B:UpdateGoldText() end)
 
--- Raven: виртуальный рюкзак — сразу под золотом, чтобы галка была на первом экране.
-Bags.args.general.args.ravenVirtualGroup = ACH:Group('Виртуальный рюкзак (Raven)', nil, 4.5)
-Bags.args.general.args.ravenVirtualGroup.inline = true
-Bags.args.general.args.ravenVirtualGroup.args.enable = ACH:Toggle('Включить виртуальный рюкзак', 'Тот же ElvUI-кадр сумок и банка: порядок RavenSort, клик по реальному слоту. Sort раскладывает физически и сбрасывает пины.', 1, nil, nil, nil, function() return E.db.bags.ravenVirtual and E.db.bags.ravenVirtual.enable end, function(_, value) E.db.bags.ravenVirtual = E.db.bags.ravenVirtual or { pins = {}, pinsBank = {}, autoSpecialty = true }; E.db.bags.ravenVirtual.enable = value; if B.RavenVirtualApplyMode then B:RavenVirtualApplyMode() end end)
-Bags.args.general.args.ravenVirtualGroup.args.autoSpecialty = ACH:Toggle('Автодолив спецсумок', 'BAG_UPDATE / ITEM_LOCK_CHANGED → долив в колчан и профсумки.', 2, nil, nil, nil, function() return not E.db.bags.ravenVirtual or E.db.bags.ravenVirtual.autoSpecialty ~= false end, function(_, value) E.db.bags.ravenVirtual = E.db.bags.ravenVirtual or { pins = {}, enable = false }; E.db.bags.ravenVirtual.autoSpecialty = value end, nil, function() return not (E.db.bags.ravenVirtual and E.db.bags.ravenVirtual.enable) end)
-Bags.args.general.args.ravenVirtualGroup.args.warmOnLogin = ACH:Toggle('Прогрев сумок при входе', 'Тихо открыть/закрыть сумки при входе (alpha 0): firstOpen и secure-клики готовы до боя.', 3, nil, nil, nil, function() return E.db.bags.ravenWarmOnLogin ~= false end, function(_, value) E.db.bags.ravenWarmOnLogin = value and true or false end)
-
 Bags.args.general.args.generalGroup = ACH:MultiSelect(L["General"], nil, 5, nil, nil, nil, function(_, key) return E.db.bags[key] end)
 Bags.args.general.args.generalGroup.values = {
 	transparent = L["Transparent"],
@@ -211,10 +204,29 @@ Bags.args.vendorGrays.args.enable = ACH:Toggle(L["Enable"], L["Automatically ven
 Bags.args.vendorGrays.args.interval = ACH:Range(L["Sell Interval"], L["Will attempt to sell another item in set interval after previous one was sold."], 2, { min = .1, max = 1, step = .1 })
 Bags.args.vendorGrays.args.details = ACH:Toggle(L["Vendor Gray Detailed Report"], L["Displays a detailed report of every item sold when enabled."], 3)
 Bags.args.vendorGrays.args.progressBar = ACH:Toggle(L["Progress Bar"], nil, 4)
+Bags.args.vendorGrays.args.sellWhiteDesc = ACH:Description('Grays: sell all poor junk (stock). Non-grays: only Sell Whites below. Paste [Earthroot][Fadeleaf], item links, or ids. Empty = sell no non-grays. Click an entry to remove.', 5)
+Bags.args.vendorGrays.args.sellWhiteAdd = ACH:Input('Add Sell White', 'Examples: [Earthroot][Fadeleaf]  or item link  or numeric id. Resolves names via client cache.', 6, nil, 'full', C.Blank, function(_, value)
+	if value == '' or gsub(value, '%s+', '') == '' then return end
+	local added, failed = B:VendorSellWhiteAddFromString(value)
+	E:Print(('Vendor sell list: +%d'):format(added))
+	for i = 1, #failed do
+		E:Print('  unresolved: ' .. tostring(failed[i]))
+	end
+end)
+Bags.args.vendorGrays.args.sellWhiteList = ACH:MultiSelect('Sell Whites', nil, 7, function()
+	local data, list = {}, E.db.bags.vendorGrays.sellWhite or {}
+	for key, value in pairs(list) do
+		local id = tonumber(key) or tonumber(strmatch(tostring(value), 'item:(%d+)'))
+		local name = id and GetItemInfo(id)
+		data[key] = name and format('%s [%s]', name, id) or tostring(value)
+	end
+	return data
+end, nil, nil, function(_, value) return E.db.bags.vendorGrays.sellWhite and E.db.bags.vendorGrays.sellWhite[value] end, function(_, value)
+	if E.db.bags.vendorGrays.sellWhite then E.db.bags.vendorGrays.sellWhite[value] = nil end
+	GameTooltip:Hide()
+end, nil, function() return not E.db.bags.vendorGrays.sellWhite or not next(E.db.bags.vendorGrays.sellWhite) end)
 
 Bags.args.bagSortingGroup = ACH:Group(L["Sorting"], nil, 5, nil, nil, nil, function() return (not E.Bags.Initialized) or E.db.bags.useBlizzardCleanup end)
-Bags.args.bagSortingGroup.args.ravenVirtualEnable = ACH:Toggle('Виртуальный рюкзак', 'Сумки и банк: тот же ElvUI-кадр, порядок RavenSort. Sort — раскладка + сброс пинов.', 0.5, nil, nil, nil, function() return E.db.bags.ravenVirtual and E.db.bags.ravenVirtual.enable end, function(_, value) E.db.bags.ravenVirtual = E.db.bags.ravenVirtual or { pins = {}, pinsBank = {}, autoSpecialty = true }; E.db.bags.ravenVirtual.enable = value; if B.RavenVirtualApplyMode then B:RavenVirtualApplyMode() end end)
-Bags.args.bagSortingGroup.args.ravenVirtualAuto = ACH:Toggle('Автодолив спецсумок', 'BAG_UPDATE / ITEM_LOCK_CHANGED → долив в колчан и профсумки.', 0.6, nil, nil, nil, function() return not E.db.bags.ravenVirtual or E.db.bags.ravenVirtual.autoSpecialty ~= false end, function(_, value) E.db.bags.ravenVirtual = E.db.bags.ravenVirtual or { pins = {}, enable = false }; E.db.bags.ravenVirtual.autoSpecialty = value end, nil, function() return not (E.db.bags.ravenVirtual and E.db.bags.ravenVirtual.enable) end)
 Bags.args.bagSortingGroup.args.sortInverted = ACH:Toggle(L["Sort Inverted"], L["Direction the bag sorting will use to allocate the items."], 1)
 Bags.args.bagSortingGroup.args.description = ACH:Description(L["Here you can add items or search terms that you want to be excluded from sorting. To remove an item just click on its name in the list."], 3)
 Bags.args.bagSortingGroup.args.addEntryGroup = ACH:Group(L["Add Item or Search Syntax"], nil, 3)

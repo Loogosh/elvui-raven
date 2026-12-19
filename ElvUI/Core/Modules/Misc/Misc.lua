@@ -33,6 +33,8 @@ local IsInGroup = IsInGroup
 local IsInRaid = IsInRaid
 local IsPartyLFG = IsPartyLFG
 local IsShiftKeyDown = IsShiftKeyDown
+local ConfirmLootSlot = ConfirmLootSlot
+local ConfirmLootRoll = ConfirmLootRoll
 local RaidNotice_AddMessage = RaidNotice_AddMessage
 local RepairAllItems = RepairAllItems
 local SendChatMessage = SendChatMessage
@@ -267,6 +269,35 @@ function M:AutoInvite(event, _, _, _, _, _, _, inviterGUID)
 	end
 end
 
+-- Raven: CinderTweaks LootWarnings — auto Okay on BoP bind / after Need|Greed (solo+group).
+-- ConfirmLootSlot MUST run after LootSlotCore writes pending (RVA 0x2BB8150), which
+-- happens AFTER LOOT_BIND_CONFIRM is fired — same-frame Confirm is a no-op (measured).
+-- Only one pending slot exists: coalesce to latest bind in the same tick.
+local bindLatest, bindFlushing
+function M:AutoConfirmLootBind(event, a, b)
+	if not E.db.general.autoConfirmLootBind then return end
+
+	if event == 'LOOT_BIND_CONFIRM' then
+		bindLatest = a
+		if bindFlushing then return end
+		bindFlushing = true
+		E:Delay(0, function()
+			local slot = bindLatest
+			bindLatest, bindFlushing = nil, false
+			if slot and ConfirmLootSlot then ConfirmLootSlot(slot) end
+			StaticPopup_Hide('LOOT_BIND')
+			if bindLatest ~= nil then
+				M:AutoConfirmLootBind('LOOT_BIND_CONFIRM', bindLatest)
+			end
+		end)
+	elseif event == 'CONFIRM_LOOT_ROLL' then
+		E:Delay(0, function()
+			if ConfirmLootRoll then ConfirmLootRoll(a, b) end
+			StaticPopup_Hide('CONFIRM_LOOT_ROLL')
+		end)
+	end
+end
+
 function M:RESURRECT_REQUEST()
 	if E.db.general.resurrectSound then
 		PlaySound(BOOST_THANKSFORPLAYING_SMALLER, 'Master')
@@ -347,6 +378,8 @@ function M:Initialize()
 	M:RegisterEvent('CHAT_MSG_BG_SYSTEM_NEUTRAL', 'PVPMessageEnhancement')
 	M:RegisterEvent('PARTY_INVITE_REQUEST', 'AutoInvite')
 	M:RegisterEvent('GROUP_ROSTER_UPDATE', 'AutoInvite')
+	M:RegisterEvent('LOOT_BIND_CONFIRM', 'AutoConfirmLootBind')
+	M:RegisterEvent('CONFIRM_LOOT_ROLL', 'AutoConfirmLootBind')
 	M:RegisterEvent('COMBAT_TEXT_UPDATE')
 	M:RegisterEvent('QUEST_COMPLETE')
 	M:RegisterEvent('ADDON_LOADED')
