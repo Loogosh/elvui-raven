@@ -1,6 +1,6 @@
 # ElvUI for Raven (Classic 1.14.2)
 
-Package: `ElvUI` + `ElvUI_Libraries` + `ElvUI_Options` · Interface **11402** · Version **14.02**
+Package: `ElvUI` + `ElvUI_Libraries` + `ElvUI_Options` · Interface **11402** · Version **14.03**
 
 ## About
 
